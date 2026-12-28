@@ -31,10 +31,11 @@ const (
 // goroutine-safe with single-flight refresh: concurrent callers serialize on the mint and
 // reuse its result. The cached expiry is taken from the minted JWS's own exp claim when
 // present, falling back to the portal response expiry (expires_in / expires_at) otherwise.
-// 429/5xx are retried with bounded jittered backoff, waiting at least the response's
-// Retry-After; a Retry-After beyond the backoff ceiling ends the mint at once with the
-// error, whose RetryAfter carries the server's wait. 401/403 are terminal. The pk_ and the
-// minted JWS never appear in the String() form.
+// The mint is sent again when Portal's answer is retryable (its retryable, else a positive
+// Retry-After), with bounded jittered backoff, waiting at least the response's Retry-After; a Retry-After
+// beyond the backoff ceiling ends the mint at once with the error, whose RetryAfter carries
+// the server's wait. Any other answer ends it at once. The pk_ and the minted JWS never
+// appear in the String() form.
 type ControlTokenSource struct {
 	client *transport.Client
 	apiKey string // pk_
@@ -68,7 +69,7 @@ func WithJitter(f func() float64) Option { return func(s *ControlTokenSource) { 
 // WithSkew sets how long before expiry the token is considered stale (default 60s).
 func WithSkew(d time.Duration) Option { return func(s *ControlTokenSource) { s.skew = d } }
 
-// WithMaxAttempts sets the mint retry budget for 429/5xx (default 4, min 1).
+// WithMaxAttempts sets the mint's send budget for retryable answers (default 4, min 1).
 func WithMaxAttempts(n int) Option {
 	return func(s *ControlTokenSource) {
 		if n < 1 {
@@ -135,29 +136,35 @@ func (s *ControlTokenSource) mint(ctx context.Context) (string, error) {
 		if !errors.As(err, &ae) {
 			return "", err // transport fault (timeout/connection) — terminal, already typed
 		}
-		switch {
-		case ae.Status == 401:
-			return "", &InvalidClientKey{tokenBaseFrom("unknown or revoked project client key", ae)}
-		case ae.Status == 403:
-			return "", &InsufficientScope{tokenBaseFrom("this key may not mint control-plane tokens (needs pk_session/pk_admin)", ae)}
-		case ae.Status == 429 || (ae.Status >= 500 && ae.Status <= 599):
-			// Retry-After is a floor on the wait. One beyond the backoff ceiling ends the
-			// mint with the server's wait (the error's RetryAfter) instead of retrying early.
-			if last || ae.RetryAfter > maxBackoff {
-				if ae.Status == 429 {
-					return "", &RateLimited{tokenBaseFrom("portal rate-limited the control-token mint", ae)}
-				}
-				return "", &ControlTokenError{tokenBaseFrom("portal error minting control token", ae)}
-			}
-			if serr := s.sleeper(ctx, max(s.backoff(i+1), ae.RetryAfter)); serr != nil {
-				return "", serr
-			}
-		default:
-			return "", &ControlTokenError{tokenBaseFrom("unexpected portal response minting control token", ae)}
+		// Portal's answer decides whether to send the mint again: its retryable, else a
+		// positive Retry-After (transport.Do judges every Portal answer so). Retry-After is a
+		// floor on the wait; one beyond the backoff ceiling ends the mint with the server's
+		// wait (the error's RetryAfter) instead of retrying early.
+		if !ae.Retryable || last || ae.RetryAfter > maxBackoff {
+			return "", mintError(ae)
+		}
+		if serr := s.sleeper(ctx, max(s.backoff(i+1), ae.RetryAfter)); serr != nil {
+			return "", serr
 		}
 	}
 	// Unreachable: the loop returns on the last attempt for every retryable branch.
 	return "", &ControlTokenError{tokenBase{Msg: "control-token mint exhausted retries"}}
+}
+
+// mintError is the typed error for Portal's refusal of the mint; the status picks the type.
+func mintError(ae *problem.APIError) error {
+	switch {
+	case ae.Status == 401:
+		return &InvalidClientKey{tokenBaseFrom("unknown or revoked project client key", ae)}
+	case ae.Status == 403:
+		return &InsufficientScope{tokenBaseFrom("this key may not mint control-plane tokens (needs pk_session/pk_admin)", ae)}
+	case ae.Status == 429:
+		return &RateLimited{tokenBaseFrom("portal rate-limited the control-token mint", ae)}
+	case ae.Status >= 500 && ae.Status <= 599:
+		return &ControlTokenError{tokenBaseFrom("portal error minting control token", ae)}
+	default:
+		return &ControlTokenError{tokenBaseFrom("unexpected portal response minting control token", ae)}
+	}
 }
 
 func (s *ControlTokenSource) postMint(ctx context.Context) (*transport.Response, error) {

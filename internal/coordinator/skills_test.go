@@ -85,7 +85,7 @@ func TestSkills_ServedAndVersions(t *testing.T) {
 	if _, err := c.DeleteSkillVersion(ctx, "ct_", "book-flight", "1"); err != nil {
 		t.Fatalf("DeleteSkillVersion: %v", err)
 	}
-	if r, err := c.SetSkillEnabled(ctx, "ct_", "pdf", false); err != nil || !contains(string(r), `"changed":true`) {
+	if r, err := c.SetSkillEnabled(ctx, "ct_", "pdf", false, ""); err != nil || !contains(string(r), `"changed":true`) {
 		t.Fatalf("SetSkillEnabled = %s, %v", r, err)
 	}
 	if enabled, ok := enabledBody["enabled"].(bool); !ok || enabled {

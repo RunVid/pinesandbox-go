@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"go.pinesandbox.io/computer/internal/base/problem"
 	"go.pinesandbox.io/computer/internal/base/spec"
 	"go.pinesandbox.io/computer/internal/base/transport"
 )
@@ -275,6 +276,23 @@ func TestErrorMapping(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), tc.msg) {
 				t.Errorf("status %d message = %q, want it to contain %q", tc.status, err.Error(), tc.msg)
+			}
+		})
+	}
+}
+
+// TestErrorMapping_HandledErrors: every lifecycle answer the contract table names raises its
+// own error, so a new table row needs its case in statusError.
+func TestErrorMapping_HandledErrors(t *testing.T) {
+	for _, answer := range problem.HandledAnswers("lifecycle") {
+		t.Run(answer.Error, func(t *testing.T) {
+			c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(answer.Status)
+				fmt.Fprintf(w, `{"code":%q,"type":%q,"message":"refused"}`, answer.Code, answer.ProblemType)
+			}, &fakeSource{initial: "jws1"})
+			_, err := c.Get(context.Background(), "x")
+			if got := fmt.Sprintf("%T", err); got != "*controlplane."+answer.Error && got != "*problem."+answer.Error {
+				t.Fatalf("%+v → %s (%v)", answer, got, err)
 			}
 		})
 	}
@@ -636,5 +654,97 @@ func TestConditionalWaitHonorsCallerDeadlineWithoutNegotiatingServerTiming(t *te
 		if err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+// TestStatusError_RetryableAndReason: a lifecycle error carries the server's retryable and
+// reason. Without retryable (an older server, or a body that isn't the server's), it is
+// retryable only when the answer set Retry-After; the status is never a guess.
+func TestStatusError_RetryableAndReason(t *testing.T) {
+	cases := []struct {
+		name, body, retryAfter string
+		status                 int
+		retryable              bool
+		reason, code, msg      string
+	}{
+		{"wire true", `{"type":"urn:pinesandbox:problem:computer-service-unavailable","code":"COMPUTER_SERVICE_UNAVAILABLE","message":"m","retryable":true}`, "", 503, true, "", "COMPUTER_SERVICE_UNAVAILABLE", "m"},
+		{"wire false over Retry-After", `{"code":"COMPUTER_CLASS_UNAVAILABLE","message":"m","retryable":false}`, "5", 500, false, "", "COMPUTER_CLASS_UNAVAILABLE", "m"},
+		{"conflict reason", `{"code":"COMPUTER_LIFECYCLE_CONFLICT","message":"m","retryable":false,"reason":"not_paused"}`, "", 409, false, "not_paused", "COMPUTER_LIFECYCLE_CONFLICT", "m"},
+		{"old server with Retry-After", `{"code":"COMPUTER_CREATE_BUSY","message":"m"}`, "2", 503, true, "", "COMPUTER_CREATE_BUSY", "m"},
+		{"old server without Retry-After", `{"code":"INTERNAL_ERROR","message":"m"}`, "", 500, false, "", "INTERNAL_ERROR", "m"},
+		{"old 412", `{"code":"COMPUTER_CHANGED","message":"m"}`, "", 412, false, "", "COMPUTER_CHANGED", "m"},
+		{"load balancer HTML", `<html><body>502 Bad Gateway</body></html>`, "", 502, false, "", "", "control plane error (HTTP 502)"},
+		{"old 422 detail list keeps its code", `{"code":"INVALID_REQUEST","detail":[{"loc":["body","timeout"],"msg":"bad"}]}`, "", 422, false, "", "INVALID_REQUEST", "control plane error (HTTP 422)"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+				if tc.retryAfter != "" {
+					w.Header().Set("Retry-After", tc.retryAfter)
+				}
+				w.WriteHeader(tc.status)
+				fmt.Fprint(w, tc.body)
+			}, &fakeSource{initial: "jws1"})
+			_, err := c.Get(context.Background(), "x")
+			retryable, ok := Retryable(err)
+			if !ok || retryable != tc.retryable {
+				t.Errorf("Retryable = %v, %v for %v, want %v", retryable, ok, err, tc.retryable)
+			}
+			var conflict *ConflictError
+			if errors.As(err, &conflict) && conflict.Reason != tc.reason {
+				t.Errorf("Reason = %q, want %q", conflict.Reason, tc.reason)
+			}
+			if !strings.Contains(err.Error(), tc.msg) {
+				t.Errorf("err = %v, want message %q", err, tc.msg)
+			}
+			var code string
+			switch e := err.(type) {
+			case *ServerError:
+				code = e.Code
+			case *ConflictError:
+				code = e.Code
+			case *UnprocessableEntityError:
+				code = e.Code
+			}
+			if code != tc.code {
+				t.Errorf("Code = %q, want %q", code, tc.code)
+			}
+		})
+	}
+	if _, ok := Retryable(errors.New("pinesandbox: not a lifecycle error")); ok {
+		t.Error("Retryable judged an error that isn't a lifecycle answer")
+	}
+}
+
+// TestStatusError_NullRetryableAndBodyRequestID: `"retryable": null` is an absent judgment,
+// so Retry-After decides; the body's request_id wins over the X-Request-Id header, which
+// stays the fallback.
+func TestStatusError_NullRetryableAndBodyRequestID(t *testing.T) {
+	for _, tc := range []struct {
+		name, body, retryAfter, wantID string
+		want                           bool
+	}{
+		{"null with Retry-After", `{"code":"COMPUTER_CREATE_BUSY","retryable":null,"request_id":"body-id"}`, "2", "body-id", true},
+		{"null without Retry-After", `{"code":"INTERNAL_ERROR","retryable":null}`, "", "header-id", false},
+		{"not a boolean, with Retry-After", `{"code":"COMPUTER_CREATE_BUSY","retryable":"yes"}`, "2", "header-id", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("X-Request-Id", "header-id")
+				if tc.retryAfter != "" {
+					w.Header().Set("Retry-After", tc.retryAfter)
+				}
+				w.WriteHeader(503)
+				fmt.Fprint(w, tc.body)
+			}, &fakeSource{initial: "jws1"})
+			_, err := c.Get(context.Background(), "x")
+			var server *ServerError
+			if !errors.As(err, &server) {
+				t.Fatalf("err = %T (%v), want *ServerError", err, err)
+			}
+			if server.Retryable != tc.want || server.RequestID != tc.wantID {
+				t.Errorf("Retryable = %v, RequestID = %q; want %v, %q", server.Retryable, server.RequestID, tc.want, tc.wantID)
+			}
+		})
 	}
 }

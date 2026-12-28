@@ -13,6 +13,7 @@ import (
 type (
 	TeachOptions       = coordinator.TeachOptions
 	AuthorSkillOptions = coordinator.AuthorSkillOptions
+	SkillResource      = coordinator.SkillResource
 )
 
 // ---- Computer-level served skills (ct_) ----
@@ -49,13 +50,22 @@ type Skills struct {
 // Skills returns the Computer's skill catalog.
 func (c *Computer) Skills() *Skills { return &Skills{c: c} }
 
-// List returns the served skills — Pine's skills plus your activated ones (raw array).
+// List returns the served skills, including enabled private packages.
 func (s *Skills) List(ctx context.Context) (json.RawMessage, error) {
 	coord, ct, err := s.c.bound()
 	if err != nil {
 		return nil, err
 	}
 	return coord.ListSkills(ctx, ct)
+}
+
+// Inventory returns the skills and any unavailable sources in one response.
+func (s *Skills) Inventory(ctx context.Context) (json.RawMessage, error) {
+	coord, ct, err := s.c.bound()
+	if err != nil {
+		return nil, err
+	}
+	return coord.SkillInventory(ctx, ct)
 }
 
 // Get returns one skill's metadata + SKILL.md body (raw): a skill authored on the
@@ -69,17 +79,57 @@ func (s *Skills) Get(ctx context.Context, name string) (json.RawMessage, error) 
 	return coord.GetSkill(ctx, ct, name)
 }
 
-// SetEnabled switches one of Pine's skills that List marks switchable on or off for the
-// agent processes this Computer starts next (raw result: the skill as the next agent is
-// offered it, and whether the switch changed). Other Pine skills cannot be switched;
-// learned skills use Activate and Deactivate. A running agent keeps its catalog until its
-// session's agent is reset.
+// SetSkillEnabledOptions optionally limits the switch to reviewed content.
+type SetSkillEnabledOptions struct {
+	ExpectedDigest string
+}
+
+// SetEnabled enables or disables an installed skill or a switchable Pine skill.
+// Installed changes apply to subsequent tasks. Pine switches apply at agent start or reset.
 func (s *Skills) SetEnabled(ctx context.Context, name string, enabled bool) (json.RawMessage, error) {
+	return s.SetEnabledWithOptions(ctx, name, enabled, SetSkillEnabledOptions{})
+}
+
+// SetEnabledWithOptions can require the installed content to match ExpectedDigest.
+func (s *Skills) SetEnabledWithOptions(ctx context.Context, name string, enabled bool, opts SetSkillEnabledOptions) (json.RawMessage, error) {
 	coord, ct, err := s.c.bound()
 	if err != nil {
 		return nil, err
 	}
-	return coord.SetSkillEnabled(ctx, ct, name, enabled)
+	return coord.SetSkillEnabled(ctx, ct, name, enabled, opts.ExpectedDigest)
+}
+
+// SkillSource holds Archive bytes, a Session and workspace-relative Path, or a public Repository and Skill name.
+type SkillSource = coordinator.SkillSource
+
+// Download exports an installed skill as a ZIP. Use an empty digest to read the current copy.
+func (s *Skills) Download(ctx context.Context, name, expectedDigest string) ([]byte, error) {
+	coord, ct, err := s.c.bound()
+	if err != nil {
+		return nil, err
+	}
+	return coord.DownloadSkill(ctx, ct, name, expectedDigest)
+}
+
+// InstallSkillOptions controls activation and protects replacements with ExpectedDigest.
+type InstallSkillOptions = coordinator.InstallSkillOptions
+
+// Install saves a ZIP, session folder or GitHub skill on the Computer. The result includes its checkpoint.
+func (s *Skills) Install(ctx context.Context, source SkillSource, opts InstallSkillOptions) (json.RawMessage, error) {
+	coord, ct, err := s.c.bound()
+	if err != nil {
+		return nil, err
+	}
+	return coord.InstallSkill(ctx, ct, source, opts)
+}
+
+// Remove removes the installed content matching expectedDigest, preserving learned history.
+func (s *Skills) Remove(ctx context.Context, name, expectedDigest string) (json.RawMessage, error) {
+	coord, ct, err := s.c.bound()
+	if err != nil {
+		return nil, err
+	}
+	return coord.RemoveInstalledSkill(ctx, ct, name, expectedDigest)
 }
 
 // Drafts returns pending drafts with their bodies (raw array).
@@ -201,7 +251,7 @@ func (c *Computer) DeactivateSkill(ctx context.Context, name string) (json.RawMe
 	return c.Skills().Deactivate(ctx, name)
 }
 
-// SetSkillEnabled switches one of Pine's switchable skills on or off (raw).
+// SetSkillEnabled enables or disables an installed skill or a switchable Pine skill.
 //
 // Deprecated: use Computer.Skills().SetEnabled.
 func (c *Computer) SetSkillEnabled(ctx context.Context, name string, enabled bool) (json.RawMessage, error) {
@@ -259,7 +309,7 @@ func parseAuthorRun(raw json.RawMessage) (*AuthorRun, error) {
 
 // StartLearn starts authoring a draft from the session's latest finished run and returns
 // the accepted run at once; scaffold (optional) seeds the SKILL.md the author continues
-// from. A run takes minutes: follow it with AuthorEvents.
+// from. A run takes minutes: follow it with AuthorEvents, or call Learn to wait for it.
 func (s *Session) StartLearn(ctx context.Context, scaffold string) (*AuthorRun, error) {
 	raw, err := sessionCall(s, func(coord *coordinator.Client, ct string) (json.RawMessage, error) {
 		return coord.LearnSkill(ctx, ct, s.name, scaffold)
@@ -292,41 +342,6 @@ func (s *Session) StartRefine(ctx context.Context, skill string, version int, gu
 		return nil, err
 	}
 	return parseAuthorRun(raw)
-}
-
-// Learn authors a draft from the session's latest finished run; scaffold (optional) seeds
-// the SKILL.md the author continues from (raw 202 body — drive AuthorEvents for progress).
-//
-// Deprecated: Learn returns as soon as the run is accepted. At the next pool minor (0.4)
-// it blocks until the authoring result, as every other server SDK's learn does. Use
-// StartLearn for the asynchronous form.
-func (s *Session) Learn(ctx context.Context, scaffold string) (json.RawMessage, error) {
-	return sessionCall(s, func(coord *coordinator.Client, ct string) (json.RawMessage, error) {
-		return coord.LearnSkill(ctx, ct, s.name, scaffold)
-	})
-}
-
-// Teach authors a draft from a human demonstration toward goal (raw 202 body).
-//
-// Deprecated: Teach returns as soon as the run is accepted. At the next pool minor (0.4)
-// it blocks until the authoring result, as every other server SDK's teach does. Use
-// StartTeach for the asynchronous form.
-func (s *Session) Teach(ctx context.Context, goal string, opts TeachOptions) (json.RawMessage, error) {
-	return sessionCall(s, func(coord *coordinator.Client, ct string) (json.RawMessage, error) {
-		return coord.TeachSkill(ctx, ct, s.name, goal, opts)
-	})
-}
-
-// Refine revises an existing immutable skill version with your guidance
-// (raw 202 body — drive AuthorEvents for progress and the resulting draft).
-//
-// Deprecated: Refine returns as soon as the run is accepted. At the next pool minor (0.4)
-// it blocks until the new draft, as every other server SDK's refine does. Use StartRefine
-// for the asynchronous form.
-func (s *Session) Refine(ctx context.Context, skill string, version int, guidance string) (json.RawMessage, error) {
-	return sessionCall(s, func(coord *coordinator.Client, ct string) (json.RawMessage, error) {
-		return coord.RefineSkill(ctx, ct, s.name, skill, version, guidance)
-	})
 }
 
 // AuthorSkill registers a SKILL.md draft you wrote yourself (raw).

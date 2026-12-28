@@ -5,20 +5,103 @@ import (
 	"encoding/json"
 	"errors"
 	"net/url"
+	"strconv"
 
 	"go.pinesandbox.io/computer/internal/base/problem"
 )
 
 // ---- served skills (Computer-level) ----
 
-// ListSkills returns the served skills — curated + activated learned (raw "skills" array).
+// ListSkills returns the raw array of curated skills, active learned skills, and enabled packages.
 func (c *Client) ListSkills(ctx context.Context, token string) (json.RawMessage, error) {
 	return c.envelopeField(ctx, "GET", "/v1/skills", token, nil, "skills")
+}
+
+func (c *Client) SkillInventory(ctx context.Context, token string) (json.RawMessage, error) {
+	body, err := c.getJSON(ctx, "/v1/skills?include_disabled=true", token)
+	if err != nil {
+		return nil, err
+	}
+	included, err := extractField(body, "includes_disabled")
+	if err != nil || string(included) != "true" {
+		return nil, &SkillInventoryUnsupportedError{}
+	}
+	return body, nil
 }
 
 // GetSkill returns one skill's metadata + full SKILL.md body (raw).
 func (c *Client) GetSkill(ctx context.Context, token, name string) (json.RawMessage, error) {
 	return c.getJSON(ctx, "/v1/skills/"+url.PathEscape(name), token)
+}
+
+// SkillSource identifies a ZIP, a session folder or one public GitHub skill.
+type SkillSource struct {
+	Archive    []byte `json:"-"`
+	Session    string `json:"session,omitempty"`
+	Path       string `json:"path,omitempty"`
+	Repository string `json:"repository,omitempty"`
+	Skill      string `json:"skill,omitempty"`
+}
+
+type InstallSkillOptions struct {
+	Enabled        *bool
+	ExpectedDigest string
+}
+
+func (c *Client) InstallSkill(ctx context.Context, token string, source SkillSource, opts InstallSkillOptions) (json.RawMessage, error) {
+	query := url.Values{}
+	if opts.Enabled != nil {
+		query.Set("enabled", strconv.FormatBool(*opts.Enabled))
+	}
+	if opts.ExpectedDigest != "" {
+		query.Set("expected_digest", opts.ExpectedDigest)
+	}
+	path := "/v1/skills"
+	if len(query) > 0 {
+		path += "?" + query.Encode()
+	}
+	req := coordReq{method: "POST", path: path, token: token}
+	folder := source.Session != "" || source.Path != ""
+	public := source.Repository != "" || source.Skill != ""
+	switch {
+	case source.Archive != nil && !folder && !public:
+		req.body, req.contentType = source.Archive, "application/zip"
+	case source.Archive == nil && folder != public:
+		data, err := json.Marshal(source)
+		if err != nil {
+			return nil, err
+		}
+		req.body, req.contentType = data, "application/json"
+	default:
+		return nil, errors.New("pinesandbox: provide one ZIP, session folder or public repository skill")
+	}
+	resp, err := c.send(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	return json.RawMessage(resp.Body), nil
+}
+
+func (c *Client) DownloadSkill(ctx context.Context, token, name, expectedDigest string) ([]byte, error) {
+	path := "/v1/skills/" + url.PathEscape(name) + "/archive"
+	if expectedDigest != "" {
+		path += "?expected_digest=" + url.QueryEscape(expectedDigest)
+	}
+	resp, err := c.send(ctx, coordReq{method: "GET", path: path, token: token, accept: "application/zip"})
+	if err != nil {
+		return nil, err
+	}
+	return resp.Body, nil
+}
+
+func (c *Client) RemoveInstalledSkill(ctx context.Context, token, name, digest string) (json.RawMessage, error) {
+	query := url.Values{"expected_digest": {digest}}
+	path := "/v1/skills/" + url.PathEscape(name) + "?" + query.Encode()
+	resp, err := c.do(ctx, "DELETE", path, token, nil)
+	if err != nil {
+		return nil, err
+	}
+	return json.RawMessage(resp.Body), nil
 }
 
 // ListSkillDrafts returns pending drafts, each with its body (raw "drafts" array).
@@ -52,10 +135,13 @@ func (c *Client) DeactivateSkill(ctx context.Context, token, name string) (json.
 	return c.postJSON(ctx, "/v1/skills/"+url.PathEscape(name)+"/deactivate", token, map[string]any{})
 }
 
-// SetSkillEnabled switches one of Pine's standard or feature skills on or off
-// for the agent processes the Computer starts next (raw result).
-func (c *Client) SetSkillEnabled(ctx context.Context, token, name string, enabled bool) (json.RawMessage, error) {
-	body, err := json.Marshal(map[string]bool{"enabled": enabled})
+// SetSkillEnabled switches an installed or switchable Pine skill on or off.
+func (c *Client) SetSkillEnabled(ctx context.Context, token, name string, enabled bool, expectedDigest string) (json.RawMessage, error) {
+	request := map[string]any{"enabled": enabled}
+	if expectedDigest != "" {
+		request["expected_digest"] = expectedDigest
+	}
+	body, err := json.Marshal(request)
 	if err != nil {
 		return nil, err
 	}
@@ -152,18 +238,31 @@ func (c *Client) RefineSkill(ctx context.Context, token, name, skill string, ver
 	return c.postJSON(ctx, "/v2/sessions/"+url.PathEscape(name)+"/refine", token, body)
 }
 
+// SkillResource is a file accompanying a learned SKILL.md, relative to its folder.
+type SkillResource struct {
+	Path          string `json:"path"`
+	ContentBase64 string `json:"content_base64"`
+	Executable    bool   `json:"executable,omitempty"`
+}
+
 // AuthorSkillOptions are the optional fields for AuthorSkillDraft.
 type AuthorSkillOptions struct {
-	Origin  string
-	Tainted *bool
+	Resources []SkillResource
+	Origin    string
+	Tainted   *bool
 }
 
 // AuthorSkillDraft registers a BYOA-authored SKILL.md draft directly. skillName is the
 // skill's kebab-case name (also in its frontmatter); name is the session (raw).
 func (c *Client) AuthorSkillDraft(ctx context.Context, token, name, skillName, skillMD, reason string, opts AuthorSkillOptions) (json.RawMessage, error) {
-	body := map[string]any{"name": skillName, "skill_md": skillMD, "reason": reason}
+	body := map[string]any{"name": skillName, "reason": reason}
 	if opts.Origin != "" {
 		body["origin"] = opts.Origin
+	}
+	if len(opts.Resources) > 0 {
+		body["folder"] = map[string]any{"skill_md": skillMD, "resources": opts.Resources}
+	} else {
+		body["skill_md"] = skillMD
 	}
 	if opts.Tainted != nil {
 		body["tainted"] = *opts.Tainted
@@ -177,6 +276,22 @@ func (c *Client) AuthorSkillDraft(ctx context.Context, token, name, skillName, s
 // budget (ErrStreamLost when it is spent). It returns the resume cursor; fn returning an
 // error (ErrStop to stop cleanly) ends the stream with that error, and so does ctx.
 func (c *Client) AuthorEvents(ctx context.Context, token, name, authorID, lastEventID string, fn func(data []byte) error) (string, error) {
+	return c.followAuthor(ctx, token, name, authorID, lastEventID, func(ev AgentEvent) error { return fn(ev.Raw) })
+}
+
+// AwaitAuthor follows a skill author run to its result.
+func (c *Client) AwaitAuthor(ctx context.Context, token, name, authorID string) (*AgentResult, error) {
+	var result *AgentResult
+	_, err := c.followAuthor(ctx, token, name, authorID, "", func(ev AgentEvent) error {
+		if r, ok := ev.Result(); ok {
+			result = r
+		}
+		return nil
+	})
+	return result, err
+}
+
+func (c *Client) followAuthor(ctx context.Context, token, name, authorID, lastEventID string, fn func(AgentEvent) error) (string, error) {
 	path := "/v2/sessions/" + url.PathEscape(name) + "/skills/author/" + url.PathEscape(authorID) + "/events"
 	cursor := lastEventID
 	var failure error
@@ -185,7 +300,7 @@ func (c *Client) AuthorEvents(ctx context.Context, token, name, authorID, lastEv
 		func(ev AgentEvent) bool { ended = ev.Type == "result"; return ended },
 		func(ev AgentEvent, err error) bool {
 			if err == nil {
-				err = fn(ev.Raw)
+				err = fn(ev)
 			}
 			failure = err
 			return err == nil

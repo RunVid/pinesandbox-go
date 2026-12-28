@@ -1,6 +1,8 @@
 // Package binder runs the Computer bind handshake: fetch the coord's ephemeral pubkey,
 // mint per-attach credentials, HPKE-seal {computer_key, broker_grant}, and POST the bind —
-// with the converging retry budgets of the bind decision table. Once Portal commits an
+// with the converging retry budgets of the bind decision table. A mint Portal refuses with
+// retryable true is resent with the same Idempotency-Key within the same budget, waiting at
+// least its Retry-After. Once Portal commits an
 // authorization, all same-pod retries REUSE that envelope byte-for-byte (coord keys
 // idempotency on jti+ciphertext). An expired restore challenge restarts only the two-round
 // restore transaction with the same authorization. Pod-identity shifts and other terminal
@@ -157,18 +159,27 @@ func Bind(ctx context.Context, cfg Config) (*coordinator.BindResult, error) {
 		if env == nil {
 			e, err := mintEnvelope(ctx, cfg)
 			if err != nil {
-				// A mint failure: a transport blip / coord-not-ready is readiness; a portal
-				// auth/ownership failure is terminal.
-				if class, _ := classify(err); class == bind.ClassReadiness && cfg.Clock().Before(deadline) {
-					convergeWaits++
-					if serr := cfg.Sleeper(ctx, convergenceBackoff(convergeWaits)); serr != nil {
-						return nil, serr
+				// A mint failure: a transport blip / coord-not-ready is readiness, and so is
+				// Portal's answer when it says retryable; any other Portal answer is terminal.
+				if class, _ := classify(err); class != bind.ClassReadiness {
+					return nil, err
+				}
+				convergeWaits++
+				delay := convergenceBackoff(convergeWaits)
+				if retryAfter, portal := portalRetry(err); portal {
+					delay = max(delay, retryAfter)
+					// Resent with the same Idempotency-Key until Portal's wait would outlast
+					// the deadline; then the caller gets Portal's answer as it is.
+					if !cfg.Clock().Add(delay).Before(deadline) {
+						return nil, err
 					}
-					continue
-				} else if class == bind.ClassReadiness {
+				} else if !cfg.Clock().Before(deadline) {
 					return nil, bind.NewBindTimeoutError("the Computer did not become bindable within the readiness deadline", err)
 				}
-				return nil, err
+				if serr := cfg.Sleeper(ctx, delay); serr != nil {
+					return nil, serr
+				}
+				continue
 			}
 			env = e
 		}
@@ -444,22 +455,21 @@ func restoreKey(prior map[int][]byte) *wireKey {
 func b64(b []byte) string { return base64.RawURLEncoding.EncodeToString(b) }
 
 // classify maps a handshake error to its retry class. Order matters: transport faults are
-// readiness; a portal mint error (which WRAPS an APIError) is terminal and must be caught
-// before the generic APIError unwrap; a raw coord *problem.APIError goes through
-// bind.Classify; anything else is terminal.
+// readiness; a portal mint error (which WRAPS an APIError) follows Portal's retryable and
+// must be caught before the generic APIError unwrap; a raw coord *problem.APIError goes
+// through bind.Classify; anything else is terminal.
 func classify(err error) (bind.Class, error) {
 	var te *transport.TimeoutError
 	var ce *transport.ConnectionError
 	if errors.As(err, &te) || errors.As(err, &ce) {
 		return bind.ClassReadiness, err
 	}
-	// Portal mint failures are terminal (auth/ownership/registration) — not a pod-readiness
-	// or coord-race signal — even though they wrap an APIError.
-	var ace *tokens.AttachCredentialsError
-	var uce *tokens.UnknownComputerError
-	var cre *tokens.ComputerRegistrationError
-	var brc *tokens.BindingRevisionConflictError
-	if errors.As(err, &ace) || errors.As(err, &uce) || errors.As(err, &cre) || errors.As(err, &brc) {
+	// A Portal mint failure is not a pod-readiness or coord-race signal, even though it
+	// wraps an APIError: it is readiness only when Portal says the same mint can succeed.
+	if retryable, portal := tokens.Retryable(err); portal {
+		if retryable {
+			return bind.ClassReadiness, err
+		}
 		return bind.ClassTerminal, err
 	}
 	var ae *problem.APIError
@@ -467,6 +477,20 @@ func classify(err error) (bind.Class, error) {
 		return bind.Classify(bind.Outcome{Status: ae.Status, ProblemType: ae.ProblemType, Message: ae.Detail})
 	}
 	return bind.ClassTerminal, err
+}
+
+// portalRetry reports whether err is Portal's refusal of the mint with retryable true, and
+// the Retry-After Portal sent with it. A refused mint changes no binding, so resending it
+// with the same Idempotency-Key is safe.
+func portalRetry(err error) (time.Duration, bool) {
+	if retryable, portal := tokens.Retryable(err); !portal || !retryable {
+		return 0, false
+	}
+	var ae *problem.APIError
+	if errors.As(err, &ae) {
+		return ae.RetryAfter, true
+	}
+	return 0, true
 }
 
 // convergenceBackoff is the capped linear readiness wait: min(0.5·n, 3s).

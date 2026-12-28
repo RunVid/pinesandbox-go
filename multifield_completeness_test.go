@@ -53,8 +53,7 @@ func TestMultiFieldResponses_ConsciouslyHandled(t *testing.T) {
 		"getAgentEventsPageV2": "not exposed yet: paged history is currently used by Portal",
 
 		// flattened — a subset is returned on purpose (low-value metadata dropped)
-		"listSkills": "flattened: returns the skills array; generated_at is manifest " +
-			"metadata not worth a wrapper DTO (read it via GetSkill if needed)",
+		"listSkills": "List returns the skills array; Inventory returns the full response",
 		"tabsList": "flattened: returns []Tab; api_version + *_generation are snapshot-" +
 			"staleness metadata — not surfaced (revisit if stale-tab detection is needed)",
 	}

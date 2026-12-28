@@ -52,3 +52,10 @@ type AgentProtocolUnsupportedError struct{}
 func (*AgentProtocolUnsupportedError) Error() string {
 	return "pinesandbox: this Computer does not support the required public agent protocol; Stop this Computer, then Start to update it"
 }
+
+// SkillInventoryUnsupportedError means the Computer cannot list disabled skills.
+type SkillInventoryUnsupportedError struct{}
+
+func (*SkillInventoryUnsupportedError) Error() string {
+	return "pinesandbox: this Computer does not support listing disabled skills"
+}

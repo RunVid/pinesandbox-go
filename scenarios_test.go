@@ -97,12 +97,16 @@ type scenarioError struct {
 // compare the thrown class.
 var scenarioErrorClasses = map[string]func(error) bool{
 	"ApiError":                          isErrorType[*APIError],
+	"ConflictError":                     isErrorType[*ConflictError],
+	"ServerError":                       isErrorType[*ServerError],
 	"ConnectionError":                   isErrorType[*ConnectionError],
 	"TimeoutError":                      isErrorType[*TimeoutError],
 	"TokenRejectedError":                isErrorType[*TokenRejectedError],
 	"SandboxGoneError":                  isErrorType[*SandboxGoneError],
+	"SkillInventoryUnsupportedError":    isErrorType[*SkillInventoryUnsupportedError],
 	"RunUnconfirmedError":               isErrorType[*RunUnconfirmedError],
 	"CapacityExceededError":             isErrorType[*CapacityExceededError],
+	"CreateRateLimitedError":            isErrorType[*CreateRateLimitedError],
 	"SpendLimitReachedError":            isErrorType[*SpendLimitReachedError],
 	"BindingRevisionConflictError":      isErrorType[*BindingRevisionConflictError],
 	"AttachAuthorizationCommittedError": isErrorType[*AttachAuthorizationCommittedError],
@@ -114,6 +118,7 @@ var scenarioErrorClasses = map[string]func(error) bool{
 	"BindError":                         isErrorType[*BindError],
 	"SandboxUnusableError":              isErrorType[*SandboxUnusableError],
 	"RateLimitedError":                  isErrorType[*RateLimited],
+	"ControlTokenError":                 isErrorType[*ControlTokenError],
 	"ArtifactNotFoundError":             isErrorType[*ArtifactNotFoundError],
 	"ArtifactStorageFullError":          isErrorType[*ArtifactStorageFullError],
 	// Go's stream iterators yield the ErrStreamLost sentinel, wrapping the last fault.
@@ -320,6 +325,23 @@ func callScenario(ctx context.Context, t *testing.T, s scenario, client *Client,
 			return nil, nil, err
 		}
 		return nil, events, nil
+	case "Session.learn":
+		return value(needSession().Learn(ctx, ""))
+	case "Session.teach":
+		return value(needSession().Teach(ctx, str("goal"), TeachOptions{}))
+	case "Session.refine":
+		version, _ := s.Call.Args["version"].(float64)
+		return value(needSession().Refine(ctx, str("skill"), int(version), str("guidance")))
+	case "Session.authorSkill":
+		var resources []SkillResource
+		raw, err := json.Marshal(s.Call.Args["resources"])
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := json.Unmarshal(raw, &resources); err != nil {
+			return nil, nil, err
+		}
+		return value(needSession().AuthorSkill(ctx, str("name"), str("skill_md"), str("reason"), AuthorSkillOptions{Resources: resources}))
 	case "Session.exec":
 		return value(needSession().Exec(ctx, str("command"), ExecOptions{}, nil))
 	case "Session.listTabs":
@@ -332,11 +354,31 @@ func callScenario(ctx context.Context, t *testing.T, s scenario, client *Client,
 		return nil, nil, needSession().NotifyHuman(ctx, str("reason"), "", "")
 	case "Computer.status":
 		return value(needComputer().Status(ctx))
+	case "Computer.setIdleTimeout":
+		seconds, _ := s.Call.Args["seconds"].(float64)
+		return value(needComputer().SetIdleTimeout(ctx, time.Duration(seconds)*time.Second))
 	case "Computer.stop":
 		skipStopWait(t, s.Call)
 		return value(needComputer().Stop(ctx))
 	case "Computer.sessions":
 		return value(needComputer().Sessions(ctx))
+	case "Skills.install":
+		source := SkillSource{Session: str("session"), Path: str("path"), Repository: str("repository"), Skill: str("skill")}
+		if archive, ok := s.Call.Args["archive"].(string); ok {
+			source.Archive = []byte(archive)
+		}
+		enabled, _ := s.Call.Args["enabled"].(bool)
+		return value(needComputer().Skills().Install(ctx, source, InstallSkillOptions{Enabled: &enabled, ExpectedDigest: str("expected_digest")}))
+	case "Skills.download":
+		data, err := needComputer().Skills().Download(ctx, str("name"), str("expected_digest"))
+		return value(string(data), err)
+	case "Skills.remove":
+		return value(needComputer().Skills().Remove(ctx, str("name"), str("expected_digest")))
+	case "Skills.setEnabled":
+		enabled, _ := s.Call.Args["enabled"].(bool)
+		return value(needComputer().Skills().SetEnabledWithOptions(ctx, str("name"), enabled, SetSkillEnabledOptions{ExpectedDigest: str("expected_digest")}))
+	case "Skills.inventory":
+		return value(needComputer().Skills().Inventory(ctx))
 	case "Computer.createSession":
 		sess, err := needComputer().CreateSession(ctx, CreateSessionOptions{
 			Name: str("name"), ArtifactAccess: ArtifactAccess(str("artifact_access")),

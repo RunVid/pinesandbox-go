@@ -86,7 +86,7 @@
   {
    "problem_type": "/errors/pod-tainted",
    "error_class": "SandboxUnusableError",
-   "note": "prior bind tainted this pod"
+   "note": "this bind or an earlier one failed after changing the pod; the message says what failed"
   },
   {
    "problem_type": "/errors/bind-restore-failed",
@@ -131,7 +131,7 @@
   }
  ],
  "recovery_invariants": [
-  "coord 401 on a previously-bound ct_ => TokenRejected (binding_auth_lost on a live sandbox); NEVER an implicit in-place rebind",
+  "coord 401 on a previously-bound ct_ => TokenRejected; NEVER an implicit in-place rebind",
   "ct_ is binding-lifetime: no idle expiry, no renewal, no refresh endpoint; it lives until the pod/binding ends"
  ]
 }

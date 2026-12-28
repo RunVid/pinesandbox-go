@@ -384,6 +384,25 @@ func TestCredentials_403IsNotGenericAttachError(t *testing.T) {
 	}
 }
 
+// Every Portal answer the contract table names raises its own error, so a new table row
+// needs its case in genericForbidden.
+func TestCredentials_HandledErrors(t *testing.T) {
+	for _, answer := range problem.HandledAnswers("portal") {
+		t.Run(answer.Error, func(t *testing.T) {
+			s := newAttachSource(t, func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/problem+json")
+				w.WriteHeader(answer.Status)
+				fmt.Fprintf(w, `{"type":%q,"title":"refused","status":%d,"detail":"refused","request_id":"r1","retryable":false}`,
+					answer.ProblemType, answer.Status)
+			})
+			_, err := s.Credentials(context.Background(), validCredentialsRequest())
+			if got := fmt.Sprintf("%T", err); got != "*problem."+answer.Error && got != "*tokens."+answer.Error {
+				t.Fatalf("%+v → %s (%v)", answer, got, err)
+			}
+		})
+	}
+}
+
 func TestCredentials_GenericByStatus(t *testing.T) {
 	// 401 (bad key), 429, and 5xx all land in the generic AttachCredentialsError family
 	// (only 403 → ProjectAccessDenied, 404 → UnknownComputerError are broken out).
@@ -503,5 +522,42 @@ func TestDeleteComputer_ErrorsByStatus(t *testing.T) {
 				t.Errorf("error leaked the pk_: %v", err)
 			}
 		})
+	}
+}
+
+// TestCredentials_Retryable: a Portal error carries Portal's retryable. An answer without
+// it (a body that isn't Portal's, such as a load balancer's HTML 502) is retryable only
+// when it set Retry-After, never by status; an error the SDK makes itself is not.
+func TestCredentials_Retryable(t *testing.T) {
+	cases := []struct {
+		name, body, retryAfter string
+		status                 int
+		want                   bool
+	}{
+		{"Portal true", `{"type":"urn:pinesandbox:problem:sandbox-check-unavailable","status":503,"retryable":true}`, "", 503, true},
+		{"Portal false", `{"type":"urn:pinesandbox:problem:attach-issuer-not-configured","status":503,"retryable":false}`, "7", 503, false},
+		{"Portal 412 without retryable", `{"type":"urn:pinesandbox:problem:binding-revision-conflict","status":412}`, "", 412, false},
+		{"load balancer HTML", `<html>502 Bad Gateway</html>`, "", 502, false},
+		{"load balancer HTML with Retry-After", `<html>503</html>`, "3", 503, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newAttachSource(t, func(w http.ResponseWriter, r *http.Request) {
+				if tc.retryAfter != "" {
+					w.Header().Set("Retry-After", tc.retryAfter)
+				}
+				w.WriteHeader(tc.status)
+				fmt.Fprint(w, tc.body)
+			})
+			_, err := s.Credentials(context.Background(), validCredentialsRequest())
+			if got, ok := Retryable(err); !ok || got != tc.want {
+				t.Errorf("Retryable = %v, %v for %T (%v), want %v", got, ok, err, err, tc.want)
+			}
+		})
+	}
+	s := newAttachSource(t, func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, `not json`) })
+	_, err := s.Credentials(context.Background(), validCredentialsRequest())
+	if got, ok := Retryable(err); !ok || got {
+		t.Errorf("an unusable 200 is retryable: %v, %v (%v)", got, ok, err)
 	}
 }

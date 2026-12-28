@@ -232,6 +232,11 @@
       "retryable": true
     },
     {
+      "type": "/errors/snapshot-too-large",
+      "status": 500,
+      "retryable": false
+    },
+    {
       "type": "/errors/capture-not-enabled",
       "status": 503,
       "retryable": false
@@ -437,6 +442,11 @@
     {
       "type": "/errors/storage-exhausted",
       "status": 507,
+      "retryable": false
+    },
+    {
+      "type": "/errors/result-unsaved",
+      "status": 503,
       "retryable": false
     }
   ]

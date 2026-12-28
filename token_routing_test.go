@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path"
 	"strings"
 	"sync"
 	"testing"
@@ -54,6 +55,11 @@ func TestFacade_TokenRouting_Comprehensive(t *testing.T) {
 			// event: makes it a control event too (a typeless frame is skipped there), and
 			// the result type ends the finite author feed.
 			fmt.Fprint(w, "id: 1\nevent: controller_changed\ndata: {\"type\":\"result\"}\n\n")
+			return
+		}
+		switch path.Base(r.URL.Path) {
+		case "learn", "teach", "refine":
+			fmt.Fprint(w, `{"author_session":"au1"}`) // the blocking verbs follow this run's events
 			return
 		}
 		fmt.Fprint(w, `{}`) // minimal; parse may fail downstream — we only assert the token

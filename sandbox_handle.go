@@ -171,8 +171,14 @@ func (h *SandboxHandle) Stop(ctx context.Context) (bool, error) {
 				return false, err
 			}
 			current, readErr := h.cp.Get(waitCtx, h.id)
+			if errors.As(readErr, &missing) {
+				return true, nil
+			}
 			if readErr != nil {
 				return false, readErr
+			}
+			if computeReleased(current) {
+				return true, nil
 			}
 			if current.Status != "saving" && current.Status != "stopping" {
 				return false, err

@@ -14,6 +14,10 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"go.pinesandbox.io/computer/internal/base/transport"
+	"go.pinesandbox.io/computer/internal/bind"
+	"go.pinesandbox.io/computer/internal/tokens"
 )
 
 // TestControlSentinels_ErrorsIsBySlug: the agent-lane sentinels match the live wire error by
@@ -313,6 +317,9 @@ func TestCreateComputer_CreateRateLimitedReachesCaller(t *testing.T) {
 	if !errors.As(err, &rl) || rl.RetryAfter != 42*time.Second {
 		t.Fatalf("err = %#v, want *CreateRateLimitedError with RetryAfter 42s", err)
 	}
+	if !IsRetryable(err) { // an older server's answer: its Retry-After makes it retryable
+		t.Error("IsRetryable(rate-limited create with Retry-After) = false, want true")
+	}
 	if got := requests.Load(); got != 1 {
 		t.Errorf("control plane saw %d requests, want the single create", got)
 	}
@@ -398,5 +405,121 @@ func TestReadinessBudgetErrorPutsTheCallersDeadlineFirst(t *testing.T) {
 	}
 	if err := readinessBudgetError(context.Background(), expired, context.DeadlineExceeded, handle, w); !errors.As(err, &rt) || rt.SandboxID != "rt-1" {
 		t.Fatalf("SDK budget = %T %v, want *ReadyTimeoutError", err, err)
+	}
+}
+
+// TestIsRetryable_LifecycleAndPortal: IsRetryable answers the lifecycle server's and
+// Portal's judgment, through wrapping; errors the SDK makes itself are not retryable.
+func TestIsRetryable_LifecycleAndPortal(t *testing.T) {
+	lifecycle := func(status int, body string) error {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(status)
+			fmt.Fprint(w, body)
+		}))
+		defer srv.Close()
+		_, err := buildTestConnection(t, srv.URL, srv.URL).controlPlane.Get(context.Background(), "rt-1")
+		return err
+	}
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"capacity exceeded", lifecycle(429, `{"code":"COMPUTER_CAPACITY_EXCEEDED","message":"m","retryable":false}`), false},
+		{"service unavailable", lifecycle(503, `{"code":"COMPUTER_SERVICE_UNAVAILABLE","message":"m","retryable":true}`), true},
+		{"wrapped", fmt.Errorf("start: %w", lifecycle(503, `{"code":"COMPUTER_CAPACITY_UNAVAILABLE","message":"m","retryable":true}`)), true},
+		{"conflict", lifecycle(409, `{"code":"COMPUTER_LIFECYCLE_CONFLICT","message":"m","retryable":false,"reason":"not_paused"}`), false},
+		{"load balancer HTML", lifecycle(502, `<html>Bad Gateway</html>`), false},
+		{"SDK-made", errors.New("pinesandbox: no version"), false},
+	}
+	for _, tc := range cases {
+		if got := IsRetryable(tc.err); got != tc.want {
+			t.Errorf("%s: IsRetryable(%v) = %v, want %v", tc.name, tc.err, got, tc.want)
+		}
+	}
+	var conflict *ConflictError
+	if err := cases[3].err; !errors.As(err, &conflict) || conflict.Reason != "not_paused" {
+		t.Errorf("conflict = %v, want Reason not_paused", err)
+	}
+}
+
+// TestIsRetryable_AttachWrappersAnswerFalse: an attach that did not complete is not
+// retryable, even when the error that ended it was.
+func TestIsRetryable_AttachWrappersAnswerFalse(t *testing.T) {
+	retryableCause := &APIError{Status: 503, Retryable: true} // a coordinator's plain 503
+	for _, err := range []error{
+		bind.NewBindTimeoutError("not bindable", retryableCause),
+		bind.NewBindError(0, "restore challenge expired", retryableCause),
+		&AttachAuthorizationCommittedError{BindingRevision: 2, SandboxID: "rt-1", Err: retryableCause},
+	} {
+		if IsRetryable(err) {
+			t.Errorf("IsRetryable(%T) = true, want false", err)
+		}
+	}
+	portal := portalRefusalError(t)
+	if !IsRetryable(portal) {
+		t.Fatalf("Portal's retryable refusal: IsRetryable = false (%v)", portal)
+	}
+	for _, err := range []error{
+		bind.NewBindTimeoutError("not bindable", portal),
+		&AttachAuthorizationCommittedError{BindingRevision: 2, SandboxID: "rt-1", Err: portal},
+	} {
+		if IsRetryable(err) {
+			t.Errorf("IsRetryable(%T around a retryable Portal error) = true, want false", err)
+		}
+	}
+	if !IsRetryable(fmt.Errorf("read: %w", retryableCause)) {
+		t.Error("a plain wrap must keep the server's judgment")
+	}
+}
+
+// portalRefusalError is Portal's 503 sandbox-check-unavailable refusal of a mint, as the
+// attach-credentials source returns it.
+func portalRefusalError(t *testing.T) error {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(503)
+		fmt.Fprint(w, `{"type":"urn:pinesandbox:problem:sandbox-check-unavailable","status":503,"retryable":true}`)
+	}))
+	defer srv.Close()
+	src, err := tokens.NewAttachCredentialsSource(transport.New("http", strings.TrimPrefix(srv.URL, "http://")), "pk_test", "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = src.Credentials(context.Background(), tokens.CredentialsRequest{ComputerID: "c", PodUID: "p",
+		CoordBootID: "b", SandboxID: "s", PKComputer: "cGs", KeyGeneration: 1, IdempotencyKey: "k"})
+	return err
+}
+
+// TestIsRetryable_PortalSpendLimitFollowsPortalsRule: the spend-limit refusal has no
+// judgment of its own, so IsRetryable reads the Portal answer it wraps, judged by Portal's
+// rule: without `retryable`, a Retry-After makes it retryable.
+func TestIsRetryable_PortalSpendLimitFollowsPortalsRule(t *testing.T) {
+	for _, tc := range []struct {
+		body, retryAfter string
+		want             bool
+	}{
+		{`{"type":"urn:pinesandbox:problem:spend-limit-reached","status":403}`, "60", true},
+		{`{"type":"urn:pinesandbox:problem:spend-limit-reached","status":403}`, "", false},
+		{`{"type":"urn:pinesandbox:problem:spend-limit-reached","status":403,"retryable":false}`, "60", false},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if tc.retryAfter != "" {
+				w.Header().Set("Retry-After", tc.retryAfter)
+			}
+			w.WriteHeader(http.StatusForbidden)
+			fmt.Fprint(w, tc.body)
+		}))
+		src, err := tokens.NewAttachCredentialsSource(transport.New("http", strings.TrimPrefix(srv.URL, "http://")), "pk_test", "test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = src.Credentials(context.Background(), tokens.CredentialsRequest{ComputerID: "c", PodUID: "p",
+			CoordBootID: "b", SandboxID: "s", PKComputer: "cGs", KeyGeneration: 1, IdempotencyKey: "k"})
+		srv.Close()
+		var spend *SpendLimitReachedError
+		if !errors.As(err, &spend) || IsRetryable(err) != tc.want {
+			t.Errorf("%s (Retry-After %q): err = %T (%v), IsRetryable = %v, want %v", tc.body, tc.retryAfter, err, err, IsRetryable(err), tc.want)
+		}
 	}
 }

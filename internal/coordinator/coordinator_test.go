@@ -414,9 +414,8 @@ func TestSessionNotFoundRemainsAPIError(t *testing.T) {
 }
 
 // TestTokenRejectedOn401 verifies a 401 on the Computer token (ct_) maps to
-// *bind.TokenRejectedError (a report of binding_auth_lost, never an attach instruction),
-// with the underlying *problem.APIError still reachable, and that a 401 on a session token
-// (ps_) stays the plain *problem.APIError: it says nothing about the binding.
+// *bind.TokenRejectedError with the underlying *problem.APIError still reachable, and that a
+// 401 on a session token (ps_) stays the plain *problem.APIError: it says nothing about the binding.
 func TestTokenRejectedOn401(t *testing.T) {
 	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/problem+json")
@@ -431,6 +430,10 @@ func TestTokenRejectedOn401(t *testing.T) {
 	var ae *problem.APIError
 	if !errors.As(err, &ae) || ae.Status != 401 {
 		t.Errorf("underlying *problem.APIError not reachable via unwrap: %v", err)
+	}
+	want := "pinesandbox: the Computer rejected the Computer token (401) (host=" + c.Host() + ", op=GET /sessions/s)"
+	if err.Error() != want {
+		t.Errorf("message = %q\nwant      %q", err.Error(), want)
 	}
 
 	_, err = c.GetSession(context.Background(), "ps_stale", "s")

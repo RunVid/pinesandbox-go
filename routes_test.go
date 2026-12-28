@@ -97,6 +97,8 @@ var sdkRoutes = []string{
 	"POST /v1/sessions/{name}/passkeys/ceremonies/{ceremony_id}",
 	// coordinator: skills (served + authoring)
 	"GET /v1/skills",
+	"POST /v1/skills",
+	"DELETE /v1/skills/{name}",
 	"GET /v1/skills/{name}",
 	"GET /v1/skills/drafts",
 	"GET /v1/skills/versions",

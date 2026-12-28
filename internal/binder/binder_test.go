@@ -5,6 +5,9 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -105,6 +108,8 @@ func (f *fakeCoord) openRaw(t *testing.T, ciphertext string) []byte {
 type fakeMinter struct {
 	creds  *tokens.AttachCredentials
 	err    error
+	errs   []error  // optional per-call errors, before err
+	keys   []string // the Idempotency-Key of each mint
 	calls  int
 	raw    bool
 	gotReq tokens.CredentialsRequest // the last request the binder minted with
@@ -113,6 +118,10 @@ type fakeMinter struct {
 func (f *fakeMinter) Credentials(_ context.Context, req tokens.CredentialsRequest) (*tokens.AttachCredentials, error) {
 	f.calls++
 	f.gotReq = req
+	f.keys = append(f.keys, req.IdempotencyKey)
+	if i := f.calls - 1; i < len(f.errs) && f.errs[i] != nil {
+		return nil, f.errs[i]
+	}
 	if f.err != nil {
 		return nil, f.err
 	}
@@ -575,4 +584,148 @@ func TestBind_MintReadinessRetry(t *testing.T) {
 	if coord.pubkeyCalls != 2 {
 		t.Errorf("pubkeyCalls = %d, want 2 (transient mint fault retried)", coord.pubkeyCalls)
 	}
+}
+
+// portalRefusal is the error the real attach-credentials source returns for Portal's
+// answer {status, body, Retry-After}.
+func portalRefusal(t *testing.T, status int, body, retryAfter string) error {
+	t.Helper()
+	contentType := "application/problem+json"
+	if strings.HasPrefix(body, "<") { // a load balancer's page, not Portal's problem
+		contentType = "text/html"
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", contentType)
+		if retryAfter != "" {
+			w.Header().Set("Retry-After", retryAfter)
+		}
+		w.WriteHeader(status)
+		fmt.Fprint(w, body)
+	}))
+	defer srv.Close()
+	src, err := tokens.NewAttachCredentialsSource(transport.New("http", strings.TrimPrefix(srv.URL, "http://")), "pk_test", "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = src.Credentials(context.Background(), tokens.CredentialsRequest{
+		ComputerID: "c1", PodUID: "pod-1", CoordBootID: "boot-1", SandboxID: "sb-1",
+		PKComputer: "cGs", KeyGeneration: 1, IdempotencyKey: "k",
+	})
+	if err == nil {
+		t.Fatal("portalRefusal: the mint succeeded")
+	}
+	return err
+}
+
+const sandboxCheckUnavailable = `{"type":"urn:pinesandbox:problem:sandbox-check-unavailable","title":"Sandbox check unavailable",` +
+	`"status":503,"detail":"Pine couldn't check this Computer right now; retry.","request_id":"r1","retryable":true,` +
+	`"reason":"sandbox_check_unavailable"}`
+
+// TestBind_RetryablePortalRefusalResendsSameMint: Portal refusing the mint with retryable
+// true (#994 problem 6) is resent with the same Idempotency-Key after its Retry-After, or
+// the readiness backoff when it sent none, and the bind completes.
+func TestBind_RetryablePortalRefusalResendsSameMint(t *testing.T) {
+	for _, tc := range []struct {
+		retryAfter string
+		wantSleep  time.Duration
+	}{{"2", 2 * time.Second}, {"", 500 * time.Millisecond}} {
+		coord := newFakeCoord(t, bindStep{res: &coordinator.BindResult{ComputerToken: "ct"}})
+		minter := &fakeMinter{
+			errs:  []error{portalRefusal(t, 503, sandboxCheckUnavailable, tc.retryAfter)},
+			creds: &tokens.AttachCredentials{BindToken: "bt", BrokerGrant: "bg"},
+		}
+		clk := &fakeClock{t: time.Unix(1700000000, 0)}
+		cfg := baseConfig(coord, minter, clk)
+		var slept []time.Duration
+		cfg.Sleeper = func(_ context.Context, d time.Duration) error { slept = append(slept, d); clk.advance(d); return nil }
+
+		res, err := Bind(context.Background(), cfg)
+		if err != nil {
+			t.Fatalf("Retry-After %q: Bind: %v", tc.retryAfter, err)
+		}
+		if res.ComputerToken != "ct" || minter.calls != 2 || coord.bindCalls != 1 {
+			t.Errorf("Retry-After %q: res=%+v mints=%d binds=%d, want ct/2/1", tc.retryAfter, res, minter.calls, coord.bindCalls)
+		}
+		if minter.keys[0] != minter.keys[1] {
+			t.Errorf("Retry-After %q: Idempotency-Keys %q, want one key resent", tc.retryAfter, minter.keys)
+		}
+		if len(slept) != 1 || slept[0] != tc.wantSleep {
+			t.Errorf("Retry-After %q: slept %v, want [%v]", tc.retryAfter, slept, tc.wantSleep)
+		}
+	}
+}
+
+// TestBind_RetryablePortalRefusalUntilDeadline: when Portal keeps refusing with retryable
+// true, the bind ends at its deadline with Portal's own error, which still says retryable.
+func TestBind_RetryablePortalRefusalUntilDeadline(t *testing.T) {
+	coord := newFakeCoord(t)
+	refusal := portalRefusal(t, 503, sandboxCheckUnavailable, "2")
+	minter := &fakeMinter{err: refusal}
+	clk := &fakeClock{t: time.Unix(1700000000, 0)}
+
+	_, err := Bind(context.Background(), baseConfig(coord, minter, clk)) // 5s deadline
+	if err != refusal {
+		t.Fatalf("err = %T (%v), want Portal's refusal unchanged", err, err)
+	}
+	var ae *problem.APIError
+	if !errors.As(err, &ae) || !ae.Retryable {
+		t.Errorf("err does not report Portal's retryable: %v", err)
+	}
+	if minter.calls != 3 || coord.bindCalls != 0 { // t=0, 2, 4; the wait from 4 reaches 6
+		t.Errorf("mints=%d binds=%d, want 3/0", minter.calls, coord.bindCalls)
+	}
+}
+
+// TestBind_NonRetryablePortalRefusalIsTerminal: retryable false stays terminal after one mint.
+func TestBind_NonRetryablePortalRefusalIsTerminal(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		body   string
+	}{
+		{503, `{"type":"urn:pinesandbox:problem:attach-issuer-not-configured","status":503,"retryable":false}`},
+		{409, `{"type":"urn:pinesandbox:problem:idempotency-receipt-expired","status":409,"retryable":false}`},
+		{502, `<html>502 Bad Gateway</html>`}, // not Portal's answer, and no Retry-After
+	} {
+		coord := newFakeCoord(t)
+		minter := &fakeMinter{err: portalRefusal(t, tc.status, tc.body, "")}
+		_, err := Bind(context.Background(), baseConfig(coord, minter, &fakeClock{t: time.Unix(1700000000, 0)}))
+		var ace *tokens.AttachCredentialsError
+		if !errors.As(err, &ace) || minter.calls != 1 {
+			t.Errorf("%d: err=%T (%v) mints=%d, want *AttachCredentialsError after one mint", tc.status, err, err, minter.calls)
+		}
+	}
+}
+
+// TestBind_PortalTimeoutAnswerFollowsPortalsRetryable: a Portal 504 is an answer, judged by
+// Portal's rule like any other refusal. With Retry-After it is resent with the same
+// Idempotency-Key after that wait; without it the bind ends after one mint (Start then
+// releases the runtime), where it used to be retried as a readiness fault.
+func TestBind_PortalTimeoutAnswerFollowsPortalsRetryable(t *testing.T) {
+	const html = `<html>504 Gateway Timeout</html>`
+	t.Run("with Retry-After", func(t *testing.T) {
+		coord := newFakeCoord(t, bindStep{res: &coordinator.BindResult{ComputerToken: "ct"}})
+		minter := &fakeMinter{
+			errs:  []error{portalRefusal(t, 504, html, "2")},
+			creds: &tokens.AttachCredentials{BindToken: "bt", BrokerGrant: "bg"},
+		}
+		clk := &fakeClock{t: time.Unix(1700000000, 0)}
+		cfg := baseConfig(coord, minter, clk)
+		var slept []time.Duration
+		cfg.Sleeper = func(_ context.Context, d time.Duration) error { slept = append(slept, d); clk.advance(d); return nil }
+		if _, err := Bind(context.Background(), cfg); err != nil {
+			t.Fatalf("Bind: %v", err)
+		}
+		if minter.calls != 2 || minter.keys[0] != minter.keys[1] || len(slept) != 1 || slept[0] != 2*time.Second {
+			t.Errorf("mints=%d keys=%q slept=%v, want 2 mints with one key after 2s", minter.calls, minter.keys, slept)
+		}
+	})
+	t.Run("without Retry-After", func(t *testing.T) {
+		coord := newFakeCoord(t)
+		minter := &fakeMinter{err: portalRefusal(t, 504, html, "")}
+		_, err := Bind(context.Background(), baseConfig(coord, minter, &fakeClock{t: time.Unix(1700000000, 0)}))
+		var ace *tokens.AttachCredentialsError
+		if !errors.As(err, &ace) || ace.Retryable || ace.Status != 504 || minter.calls != 1 || coord.bindCalls != 0 {
+			t.Errorf("err = %T (%v), mints = %d; want a non-retryable 504 *AttachCredentialsError after one mint", err, err, minter.calls)
+		}
+	})
 }

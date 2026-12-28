@@ -392,9 +392,12 @@ func (c *Client) StreamWithRetry(ctx context.Context, method, path string, r Req
 	}
 }
 
-// Do executes method+path. On 2xx returns *Response. On non-2xx returns a typed
-// *problem.APIError (408/504 → *TimeoutError). On a transport fault returns
-// *TimeoutError / *ConnectionError (a context cancel propagates raw).
+// Do executes method+path. On 2xx returns *Response. On any other answer, a 408 or 504
+// included, returns a typed *problem.APIError whose Retryable is the answer's own
+// `retryable`, else a positive Retry-After (problem.PortalRetryable), never the data
+// plane's taxonomy: only Portal routes call Do; the lifecycle and coordinator clients read
+// their answers through DoRaw. Only a transport fault (no answer) returns *TimeoutError /
+// *ConnectionError (a context cancel propagates raw).
 func (c *Client) Do(ctx context.Context, method, path string, r Request) (*Response, error) {
 	resp, err := c.DoRaw(ctx, method, path, r)
 	if err != nil {
@@ -403,17 +406,6 @@ func (c *Client) Do(ctx context.Context, method, path string, r Request) (*Respo
 	switch {
 	case resp.Status >= 200 && resp.Status < 300:
 		return resp, nil
-	case resp.Status == http.StatusRequestTimeout, resp.Status == http.StatusGatewayTimeout:
-		// A 408/504 is a real (short-circuit) response, so it still carries the gateway's
-		// X-Request-Id. Host / Op / RequestID ride the typed fields — rendered ONCE by
-		// TimeoutError.Error() via the shared suffix — so a timeout report is self-describing
-		// even in a generic handler, with no context hand-folded into Msg.
-		return nil, &TimeoutError{
-			Host:      c.Host(),
-			Op:        r.operation(method, path),
-			RequestID: resp.Headers.Get("X-Request-Id"),
-			Msg:       fmt.Sprintf("status %d", resp.Status),
-		}
 	default:
 		// Stamp WHICH Computer + WHICH operation onto the typed error — the primary
 		// troubleshooting spine — so a generic `errors.As(&apiErr)` handler is self-describing.
@@ -421,6 +413,7 @@ func (c *Client) Do(ctx context.Context, method, path string, r Request) (*Respo
 		ae.Host = c.Host()
 		ae.Op = r.operation(method, path)
 		ae.RetryAfter = RetryAfter(resp.Headers)
+		ae.Retryable = problem.PortalRetryable(ae)
 		return nil, ae
 	}
 }

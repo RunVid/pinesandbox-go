@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // TestRetryableFallback_MatchesTaxonomy asserts the embedded table drives the fallback
@@ -180,5 +181,26 @@ func TestTaxonomyMatchesCanonical(t *testing.T) {
 	}
 	if string(got) != string(want) {
 		t.Fatalf("embedded error-taxonomy.json drifted from %s — re-copy the canonical", canonical)
+	}
+}
+
+// TestPortalRetryable: the body's retryable when sent, else whether Retry-After was set.
+func TestPortalRetryable(t *testing.T) {
+	for _, tc := range []struct {
+		body       string
+		retryAfter time.Duration
+		want       bool
+	}{
+		{`{"retryable":false}`, time.Second, false},
+		{`{"retryable":true}`, 0, true},
+		{`{"type":"/errors/internal"}`, 0, false}, // Parse's taxonomy would say true
+		{`<html>`, 0, false},
+		{`<html>`, time.Second, true},
+	} {
+		e := Parse(503, []byte(tc.body), "")
+		e.RetryAfter = tc.retryAfter
+		if got := PortalRetryable(e); got != tc.want {
+			t.Errorf("PortalRetryable(%s, %v) = %v, want %v", tc.body, tc.retryAfter, got, tc.want)
+		}
 	}
 }

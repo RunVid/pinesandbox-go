@@ -381,13 +381,11 @@ func (c *Client) openSSE(ctx context.Context, method, path, token string, body [
 }
 
 // respError maps a non-2xx coordinator response to a typed error: a 401 on a call made
-// with the Computer token (ct_) is a *bind.TokenRejectedError — a REPORT that the
-// coordinator no longer recognizes the binding's ct_, not an instruction to re-attach. On
-// a live current Computer sandbox that is binding_auth_lost; only confirmed sandbox-gone
-// evidence justifies an attach, and the SDK never implicitly rebinds (a fresh Computer
-// sandbox invalidates every ps_ and fences the old one). A 401 on a session token (ps_) says nothing about
-// the binding and stays the plain *problem.APIError. The underlying *problem.APIError is
-// wrapped, so errors.As still reaches it. A gateway /errors/sandbox-not-found response
+// with the Computer token (ct_) is a *bind.TokenRejectedError; the SDK never re-attaches
+// on its own (a fresh Computer sandbox invalidates every ps_ and fences the old one). A
+// 401 on a session token (ps_) says nothing about the binding and stays
+// the plain *problem.APIError. The underlying *problem.APIError is wrapped, so errors.As
+// still reaches it. A gateway /errors/sandbox-not-found response
 // becomes SandboxGoneError for every buffered and streaming data-plane operation; attach
 // still classifies its wrapped APIError as a phase-specific readiness signal. Everything
 // else remains the RFC-9457 *problem.APIError. op is "<METHOD> <path>"; it + the data
@@ -398,7 +396,7 @@ func (c *Client) respError(status int, body []byte, requestID, token, op string)
 	ae.Host = c.Host()
 	ae.Op = op
 	if status == 401 && strings.HasPrefix(token, "ct_") {
-		return bind.NewTokenRejectedError(401, "the Computer token was rejected by the Computer (binding_auth_lost on a running Computer; re-attach ONLY once the Computer is confirmed stopped)", ae)
+		return bind.NewTokenRejectedError(401, "the Computer rejected the Computer token (401)", ae)
 	}
 	if ae.ProblemType == "/errors/sandbox-not-found" ||
 		(status == http.StatusNotFound && ae.ProblemType == "" && op == "GET /sessions") {

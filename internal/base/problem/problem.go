@@ -76,6 +76,8 @@ type APIError struct {
 	// CurrentSandboxID is the Computer sandbox the winning binding names (wire
 	// current_sandbox_id).
 	CurrentSandboxID string
+	// sentRetryable is the body's own `retryable`, nil when it sent none (PortalRetryable).
+	sentRetryable *bool
 }
 
 func (e *APIError) Error() string {
@@ -173,13 +175,28 @@ func Parse(status int, body []byte, headerRequestID string) *APIError {
 		// ae.Status == 404 etc.). A body whose `status` disagrees (proxy rewrite / forwarded
 		// inner error) must not move the SDK's view of what the server actually returned.
 		if wp.Retryable != nil { // wire judgment wins
-			e.Retryable = *wp.Retryable
+			e.Retryable, e.sentRetryable = *wp.Retryable, wp.Retryable
 			return e
 		}
 	}
 	e.Retryable = RetryableFallback(e.ProblemType, e.Status)
 	return e
 }
+
+// AnswerRetryable is the retry judgment of a lifecycle or Portal answer: its `retryable`
+// when it sent one, else whether it set Retry-After. Unlike the taxonomy fallback Parse
+// applies for the data plane, it never guesses from the status, so a body that isn't a
+// Pine answer (an HTML 502 from a load balancer) is not retryable unless it says how long
+// to wait.
+func AnswerRetryable(sent *bool, retryAfter time.Duration) bool {
+	if sent != nil {
+		return *sent
+	}
+	return retryAfter > 0
+}
+
+// PortalRetryable is AnswerRetryable for a Portal answer the transport parsed.
+func PortalRetryable(e *APIError) bool { return AnswerRetryable(e.sentRetryable, e.RetryAfter) }
 
 // RetryableFallback is the error-taxonomy judgment for when the wire omits `retryable`
 // (older servers). Known slugs use the embedded table; unknown slugs use the documented
@@ -207,8 +224,6 @@ var ErrSpendLimitReached = errors.New("pinesandbox: project is at its spend limi
 const (
 	// SpendLimitReachedCode names that refusal.
 	SpendLimitReachedCode = "SPEND_LIMIT_REACHED"
-	// SpendLimitReachedType is its problem type, the same from every call.
-	SpendLimitReachedType = "urn:pinesandbox:problem:spend-limit-reached"
 )
 
 // SpendLimitReachedError is the one error for that refusal, whichever call met it (starting

@@ -7,8 +7,8 @@ Computer (sessions, Pine's agent, your own agent, shell, files) from a backend.
 go get go.pinesandbox.io/computer
 ```
 
-The import path is a stable public vanity path. Pin the current `v0.3.x`
-compatibility line: a `v0.3.x` patch release deprecates and never removes, and
+The import path is a stable public vanity path. Pin the current `v0.4.x`
+compatibility line: a `v0.4.x` patch release deprecates and never removes, and
 removals wait for the next minor version. `v0.3.17` was the one exception; it
 removed APIs, as its changelog lists.
 
@@ -375,18 +375,49 @@ Tokens split by tier: **`ct_` is your backend's Computer-wide token** — contro
 agent + skills-authoring mutations, lifecycle; **`ps_` is the session's own drive + reads**.
 The SDK attaches the right one per call.
 
-Skill authoring is asynchronous: `Session.StartLearn`, `Session.StartTeach`, and
-`Session.StartRefine` return the accepted `*AuthorRun`; consume progress and its terminal
-draft through `Session.AuthorEvents(run.AuthorID, …)`. (`Learn`, `Teach` and `Refine`
-behave the same today and are deprecated: at the next pool minor they wait for the
-result.) Manage skills through `Computer.Skills()`.
+`Session.Learn`, `Session.Teach` and `Session.Refine` wait for Pine's skill author, usually
+30 seconds to 3 minutes, and return the draft or why there is none. To follow the run
+yourself, `StartLearn`, `StartTeach` and `StartRefine` return the accepted `*AuthorRun` at
+once; read its progress and result through `Session.AuthorEvents(run.AuthorID, …)`. Manage
+learned skills through `Computer.Skills()`.
 
-When the Computer rejects the binding's Computer token, the SDK surfaces a typed
-`*pine.TokenRejectedError` — a report, not an attach instruction (`ct_` lasts as long
-as the binding, so on a running Computer this is `binding_auth_lost`). It never silently
-re-mints (that would start the Computer again and invalidate every `ps_`). A rejected
-session token (`ps_`) is a plain `*pine.APIError` with status 401. Reconcile, and
-read `Status` before deciding on recovery. Start requires release or authoritative
+Use `pine.SkillSource{Archive: zipBytes}` for a ZIP or pass a session folder.
+For a public GitHub skill, pass the repository and the name in `SKILL.md`.
+The Computer saves a copy of the current default branch's skill. No session
+or shell is required. Install only skills you trust.
+
+```go
+enabled := true
+source := pine.SkillSource{Repository: "vercel-labs/agent-skills", Skill: "web-design-guidelines"}
+_, err := computer.Skills().Install(ctx, source, pine.InstallSkillOptions{Enabled: &enabled})
+if err != nil { return err }
+```
+
+Installation requires the Computer token. New imports start disabled unless
+you enable them. To replace an import, pass its current digest from the
+inventory as `ExpectedDigest`. Replacements keep their enabled state unless
+you override it. Check the checkpoint result before relying on a change
+across restarts.
+
+`computer.Skills().List(ctx)` includes enabled imports. Select one by name with
+`pine.RunOptions{Skills: []string{"web-design-guidelines"}}`.
+The agent can use the skill's instructions, scripts and resources.
+
+To inspect a new skill, install it disabled and download the ZIP with
+`computer.Skills().Download(ctx, name, digest)`. Enable that copy with
+`computer.Skills().SetEnabledWithOptions(ctx, name, true, pine.SetSkillEnabledOptions{ExpectedDigest: digest})`.
+If the installed content has changed, the Computer returns a conflict and leaves the switch unchanged.
+
+Use `computer.Skills().Inventory(ctx)` to read enabled and disabled skills in one request. The response
+contains `skills` and reports omitted sources in `unavailable_sources`.
+Older Computers raise `SkillInventoryUnsupportedError` for this method.
+
+When the Computer answers 401 to the binding's Computer token, the SDK surfaces a typed
+`*pine.TokenRejectedError`;
+[Troubleshooting](https://console.pinecomputer.io/docs/troubleshooting#tokenrejectederror)
+says what to do. The SDK never re-attaches on its own (that would start
+the Computer again and invalidate every `ps_`). A rejected session token (`ps_`) is a plain
+`*pine.APIError` with status 401. Start requires release or authoritative
 absence; it creates a new binding and new sessions. Persist that binding and
 reconcile unfinished work instead of replaying mutations automatically.
 
@@ -398,9 +429,10 @@ A missing session on a live
 Computer instead matches `pine.ErrSessionNotFound`, and a control ownership
 conflict matches `pine.ErrControlNotHeld`. Once a Stop has begun, whoever sent
 it, every call matches `pine.ErrComputerStopped`: follow the Stop with
-`comp.Status(ctx)`, then Start. Use `pine.IsRetryable(err)` for the
-server's retry judgment; it intentionally does not guess whether an
-opaque transport failure or mutation is safe to replay.
+`comp.Status(ctx)`, then Start. Use `pine.IsRetryable(err)` for the server's
+retry judgment; it intentionally does not guess whether an opaque transport
+failure or mutation is safe to replay. A lifecycle or Portal answer without
+`retryable` is retryable only when it sent `Retry-After`.
 
 ## Driving the Computer with an agent
 
@@ -537,7 +569,7 @@ if err != nil {
     return err
 }
 json.NewEncoder(w).Encode(env)       // → your frontend
-// In the browser: connectionFromDelegation(env) → <pine-desktop url=… token=…/>
+// In the browser, <pine-desktop>'s delegation function returns this JSON.
 ```
 
 ## Artifacts

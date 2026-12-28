@@ -1,12 +1,12 @@
 package pinesandbox
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
 	"sort"
-	"strconv"
 	"strings"
 	"testing"
 )
@@ -66,18 +66,13 @@ var notVerbs = map[string]string{
 	"Session.Drive":            "navigation to the DriveMode noun",
 }
 
-// blockingVerbException is the single recorded exception to the facade contract: the
-// canonical learn/teach/refine block until the authoring result, but Go's released verbs
-// return the accepted run, and changing that is a breaking change held for the next pool
-// minor (0.4). Until then StartLearn/StartTeach/StartRefine are the asynchronous forms
-// and the blocking verbs keep their asynchronous Go behavior, marked // Deprecated:.
-var blockingVerbException = map[string]string{
-	"Session.Learn":  "Session.StartLearn",
-	"Session.Teach":  "Session.StartTeach",
-	"Session.Refine": "Session.StartRefine",
-}
+// Released interfaces and method expressions must still accept *Skills.
+var _ interface {
+	SetEnabled(context.Context, string, bool) (json.RawMessage, error)
+} = (*Skills)(nil)
 
 type facadeParityVerb struct {
+	GoVariants []string `json:"go_variants"`
 	Verb       string   `json:"verb"`
 	Operations []string `json:"operations"`
 	Go         string   `json:"go"`
@@ -128,13 +123,15 @@ func TestFacadeParity(t *testing.T) {
 			t.Errorf("%s has no Go name", v.Verb)
 			continue
 		}
-		if !hasMethod(v.Go) {
-			t.Errorf("%s: Go method %s does not exist", v.Verb, v.Go)
+		for _, method := range append([]string{v.Go}, v.GoVariants...) {
+			if !hasMethod(method) {
+				t.Errorf("%s: Go method %s does not exist", v.Verb, method)
+			}
+			if listed[method] {
+				t.Errorf("%s is listed for two verbs", method)
+			}
+			listed[method] = true
 		}
-		if listed[v.Go] {
-			t.Errorf("%s is listed for two verbs", v.Go)
-		}
-		listed[v.Go] = true
 	}
 	for old, canonical := range deprecatedAliases {
 		if listed[old] {
@@ -188,42 +185,4 @@ func TestFacadeParityOperationsAreSent(t *testing.T) {
 			t.Errorf("Go must send %s, but no Go verb in facade-parity.json lists it", op)
 		}
 	}
-}
-
-// TestBlockingVerbExceptionExpires keeps the one recorded exception honest: it names
-// listed verbs with an existing asynchronous form, and it fails once the SDK reaches the
-// 0.4 pool minor, where Learn/Teach/Refine must block and the exception is removed.
-func TestBlockingVerbExceptionExpires(t *testing.T) {
-	verbs := loadFacadeParity(t)
-	listed := map[string]facadeParityVerb{}
-	for _, v := range verbs {
-		listed[v.Go] = v
-	}
-	for blocking, start := range blockingVerbException {
-		v, ok := listed[blocking]
-		if !ok || !hasMethod(blocking) || !hasMethod(start) {
-			t.Errorf("exception %s → %s: both must be listed, existing verbs", blocking, start)
-			continue
-		}
-		if !contains(v.Operations, "streamAuthorEventsV2") {
-			t.Errorf("%s no longer blocks in the contract; the exception is obsolete", blocking)
-		}
-	}
-	parts := strings.Split(Version, ".")
-	minor, err := strconv.Atoi(parts[1])
-	if err != nil || parts[0] != "0" {
-		t.Fatalf("unexpected Version %q", Version)
-	}
-	if minor >= 4 {
-		t.Errorf("Version %s reached the 0.4 pool minor: make Session.Learn/Teach/Refine block, remove their deprecation notes and this exception", Version)
-	}
-}
-
-func contains(list []string, s string) bool {
-	for _, item := range list {
-		if item == s {
-			return true
-		}
-	}
-	return false
 }

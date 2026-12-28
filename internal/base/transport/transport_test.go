@@ -166,17 +166,39 @@ func TestStream_TransportFault(t *testing.T) {
 	}
 }
 
-// TestDo_GatewayTimeoutToTimeoutError: 408/504 normalize to *TimeoutError (Ruby parity).
-func TestDo_GatewayTimeoutToTimeoutError(t *testing.T) {
-	for _, status := range []int{http.StatusRequestTimeout, http.StatusGatewayTimeout} {
+// TestDo_TimeoutStatusIsAnAnswer: a 408 or 504 is an answer, not a transport timeout. It
+// is a *problem.APIError that keeps its Retry-After and problem fields and is judged by
+// Portal's rule, as every other answer: the body's retryable, else a positive Retry-After.
+func TestDo_TimeoutStatusIsAnAnswer(t *testing.T) {
+	cases := []struct {
+		status           int
+		body, retryAfter string
+		want             bool
+	}{
+		{http.StatusGatewayTimeout, `<html>504 Gateway Timeout</html>`, "", false},
+		{http.StatusGatewayTimeout, `<html>504 Gateway Timeout</html>`, "5", true},
+		{http.StatusRequestTimeout, `{"type":"urn:pinesandbox:problem:request-timeout","status":408,"retryable":true}`, "", true},
+		{http.StatusGatewayTimeout, `{"type":"urn:pinesandbox:problem:upstream-timeout","status":504,"retryable":false}`, "5", false},
+	}
+	for _, tc := range cases {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.WriteHeader(status)
+			w.Header().Set("X-Request-Id", "rid")
+			if tc.retryAfter != "" {
+				w.Header().Set("Retry-After", tc.retryAfter)
+			}
+			w.WriteHeader(tc.status)
+			_, _ = w.Write([]byte(tc.body))
 		}))
 		_, err := clientFor(t, srv).Do(context.Background(), "GET", "/x", Request{})
 		srv.Close()
 		var te *TimeoutError
-		if !errors.As(err, &te) {
-			t.Errorf("status %d → want *TimeoutError, got %T: %v", status, err, err)
+		var ae *problem.APIError
+		if errors.As(err, &te) || !errors.As(err, &ae) {
+			t.Fatalf("%d %s: err = %T (%v), want *problem.APIError", tc.status, tc.body, err, err)
+		}
+		if ae.Status != tc.status || ae.Retryable != tc.want || ae.RequestID != "rid" ||
+			(tc.retryAfter == "5") != (ae.RetryAfter == 5*time.Second) {
+			t.Errorf("%d %s (Retry-After %q): %+v, want Retryable %v", tc.status, tc.body, tc.retryAfter, ae, tc.want)
 		}
 	}
 }

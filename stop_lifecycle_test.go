@@ -649,3 +649,38 @@ func TestCreateCutByTheBudgetWhoseResendFailsStaysATimeout(t *testing.T) {
 		t.Fatalf("err = %T %v, %d creates, %d deletes", err, err, len(createIDs), deleted)
 	}
 }
+
+func TestStopJoinsAConflictingStopThatAlreadyFinished(t *testing.T) {
+	conflict, broken := &ConflictError{}, &ServerError{}
+	broken.Status = http.StatusInternalServerError
+	for _, tc := range []struct {
+		name    string
+		reread  func() (*controlplane.SandboxInfo, error)
+		gone    bool
+		wantErr error
+	}{
+		{"not found", func() (*controlplane.SandboxInfo, error) { return nil, &NotFoundError{} }, true, nil},
+		{"released", func() (*controlplane.SandboxInfo, error) {
+			return &controlplane.SandboxInfo{Status: "terminated", Reason: "COMPUTE_RELEASED"}, nil
+		}, true, nil},
+		{"running", func() (*controlplane.SandboxInfo, error) { return &controlplane.SandboxInfo{Status: "running"}, nil }, false, conflict},
+		{"pausing", func() (*controlplane.SandboxInfo, error) { return &controlplane.SandboxInfo{Status: "pausing"}, nil }, false, conflict},
+		{"read failure", func() (*controlplane.SandboxInfo, error) { return nil, broken }, false, broken},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reads, stops := 0, 0
+			cp := &fakeCP{get: func(context.Context, string) (*controlplane.SandboxInfo, error) {
+				reads++
+				if reads == 1 {
+					return &controlplane.SandboxInfo{Status: "running"}, nil
+				}
+				return tc.reread()
+			}, stop: func(context.Context, string, string) error { stops++; return conflict }}
+			h, _ := newTestHandle(cp, "running")
+			gone, err := h.Stop(context.Background())
+			if gone != tc.gone || err != tc.wantErr || reads != 2 || stops != 1 {
+				t.Fatalf("gone=%v err=%v reads=%d stops=%d", gone, err, reads, stops)
+			}
+		})
+	}
+}

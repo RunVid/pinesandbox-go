@@ -375,15 +375,15 @@ func (s *AttachCredentialsSource) generic(ae *problem.APIError, op string) error
 
 // genericForbidden is generic with an operation-specific 403 message.
 func (s *AttachCredentialsSource) genericForbidden(ae *problem.APIError, op, forbidden string) error {
+	if problem.HandledPortal(ae.Status, "", ae.ProblemType) == "SpendLimitReachedError" {
+		return &problem.SpendLimitReachedError{Status: ae.Status, Code: problem.SpendLimitReachedCode, Msg: ae.Detail,
+			Host: ae.Host, Op: ae.Op, RequestID: ae.RequestID, Cause: ae}
+	}
 	var msg string
 	switch ae.Status {
 	case 401:
 		msg = "invalid or unknown project client key"
 	case 403:
-		if ae.ProblemType == problem.SpendLimitReachedType {
-			return &problem.SpendLimitReachedError{Status: ae.Status, Code: problem.SpendLimitReachedCode, Msg: ae.Detail,
-				Host: ae.Host, Op: ae.Op, RequestID: ae.RequestID, Cause: ae}
-		}
 		return &ProjectAccessDenied{tokenBaseFrom(forbidden, ae)}
 	case 429:
 		msg = "portal rate-limited the " + op

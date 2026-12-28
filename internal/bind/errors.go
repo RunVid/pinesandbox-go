@@ -7,6 +7,8 @@ package bind
 import (
 	"errors"
 	"fmt"
+
+	"go.pinesandbox.io/computer/internal/base/problem"
 )
 
 // ErrNotBound is the cause of the BindError a Computer handle without a binding returns;
@@ -84,14 +86,18 @@ type BindTimeoutError struct{ base }
 
 func (e *BindTimeoutError) Error() string { return errMsg("bind readiness timeout", e.Status, e.Msg) }
 
-// TokenRejectedError: a 401 on the binding's Computer token (ct_). Produced by the request
-// layer. A report, not an instruction: on a live, current Computer sandbox this is
-// binding_auth_lost — reconcile; only confirmed sandbox-gone evidence justifies an attach.
-// The SDK never implicitly rebinds (a fresh Computer sandbox invalidates every ps_ and
-// fences the old one's state).
+// TokenRejectedError: the Computer answered 401 to the Computer token (ct_). Produced by the
+// request layer; it wraps the 401 *problem.APIError.
 type TokenRejectedError struct{ base }
 
-func (e *TokenRejectedError) Error() string { return errMsg("token rejected", e.Status, e.Msg) }
+// Error is the message, then the 401's host, operation and request id.
+func (e *TokenRejectedError) Error() string {
+	var ae *problem.APIError
+	if errors.As(e.Cause, &ae) {
+		return "pinesandbox: " + e.Msg + problem.ContextSuffix(ae.Host, ae.Op, ae.RequestID)
+	}
+	return "pinesandbox: " + e.Msg
+}
 
 // Constructors let the bind orchestrator (internal/binder) produce the errors the
 // classifier doesn't (the readiness-deadline timeout and restore-restart fallback)
@@ -107,7 +113,7 @@ func NewBindError(status int, msg string, cause error) *BindError {
 	return &BindError{base{Status: status, Msg: msg, Cause: cause}}
 }
 
-// NewTokenRejectedError builds a TokenRejectedError (a 401 on the binding's ct_).
+// NewTokenRejectedError builds a TokenRejectedError (a 401 on the Computer token).
 // cause is wrapped so callers can still errors.As to the underlying *problem.APIError.
 func NewTokenRejectedError(status int, msg string, cause error) *TokenRejectedError {
 	return &TokenRejectedError{base{Status: status, Msg: msg, Cause: cause}}

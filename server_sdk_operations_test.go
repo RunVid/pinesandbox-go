@@ -92,6 +92,9 @@ var implementedServerSDKOperations = map[string]any{
 
 	// skills
 	"getCapabilities":      (*Computer).Capabilities,
+	"downloadSkillPackage": (*Skills).Download,
+	"uploadSkillPackage":   (*Skills).Install,
+	"removeInstalledSkill": (*Skills).Remove,
 	"listSkills":           (*Skills).List,
 	"getSkill":             (*Skills).Get,
 	"setSkillEnabled":      (*Skills).SetEnabled,

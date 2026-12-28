@@ -40,3 +40,39 @@ func TestProjectPolicyDiscovery(t *testing.T) {
 		}
 	}
 }
+
+// TestPortalRoutesJudgeRetryableLikePortalErrors: the Portal routes that return the
+// transport's *APIError judge it as every Portal error is judged: the body's retryable, else
+// a positive Retry-After. A load balancer's HTML 502 without Retry-After is not retryable.
+func TestPortalRoutesJudgeRetryableLikePortalErrors(t *testing.T) {
+	cases := []struct {
+		name, body, retryAfter string
+		want                   bool
+	}{
+		{"HTML 502", `<html>502 Bad Gateway</html>`, "", false},
+		{"HTML 502 with Retry-After", `<html>502 Bad Gateway</html>`, "5", true},
+		{"Portal says false", `{"type":"urn:pinesandbox:problem:internal","status":502,"retryable":false}`, "5", false},
+		{"Portal says true", `{"type":"urn:pinesandbox:problem:internal","status":502,"retryable":true}`, "", true},
+	}
+	for _, tc := range cases {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if tc.retryAfter != "" {
+				w.Header().Set("Retry-After", tc.retryAfter)
+			}
+			w.WriteHeader(http.StatusBadGateway)
+			fmt.Fprint(w, tc.body)
+		}))
+		client, err := NewClient(ClientOptions{Endpoint: "http://pine.localhost:8080", ControlHost: strings.TrimPrefix(srv.URL, "http://"), APIKey: "pk_test"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, policyErr := client.ProjectPolicy(context.Background())
+		_, diagnosticErr := client.GetDiagnostic(context.Background(), "diag_0123456789abcdef")
+		srv.Close()
+		for route, err := range map[string]error{"ProjectPolicy": policyErr, "GetDiagnostic": diagnosticErr} {
+			if err == nil || IsRetryable(err) != tc.want {
+				t.Errorf("%s %s: IsRetryable(%v) = %v, want %v", route, tc.name, err, IsRetryable(err), tc.want)
+			}
+		}
+	}
+}

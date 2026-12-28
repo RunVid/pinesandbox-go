@@ -135,7 +135,9 @@ type (
 	// {Status, ProblemType, Detail, RequestID, Retryable}, errors.Is the control sentinels
 	// above, or switch on ProblemType.
 	APIError = problem.APIError
-	// TimeoutError is a normalized request timeout (net deadline, context, or 408/504).
+	// TimeoutError is a normalized request timeout with no answer: a net timeout, a
+	// context deadline, or a stream that went quiet. A 408 or 504 is an answer, not a
+	// TimeoutError: it is the error its route raises for any other status.
 	TimeoutError = transport.TimeoutError
 	// ConnectionError is a normalized connection failure (dial/DNS/TLS/EOF).
 	ConnectionError = transport.ConnectionError
@@ -143,11 +145,14 @@ type (
 	// major version.
 	SpecVersionMismatch = spec.MismatchError
 	// SandboxGoneError means the Computer can't be reached at its host, which is also
-	// true while it's paused or recovering. It wraps APIError, preserving
+	// true while it's paused, and once Start or Recover has moved it to a new runtime;
+	// read the Computer's status before acting. It wraps APIError, preserving
 	// host/op/request-id diagnostics via errors.As.
 	SandboxGoneError = coordinator.SandboxGoneError
 	// AgentProtocolUnsupportedError is a local capability refusal, not an APIError.
 	AgentProtocolUnsupportedError = coordinator.AgentProtocolUnsupportedError
+	// SkillInventoryUnsupportedError means the Computer cannot list disabled skills.
+	SkillInventoryUnsupportedError = coordinator.SkillInventoryUnsupportedError
 	// RunUnconfirmedError is a run whose response never arrived; send it again
 	// with its IdempotencyKey. It wraps the error that ended the run, the
 	// context's error when the context ended first. After a lost response that
@@ -155,17 +160,37 @@ type (
 	RunUnconfirmedError = coordinator.RunUnconfirmedError
 )
 
-// IsRetryable returns the server's retry judgment for a data-plane API error,
-// including errors wrapped by SandboxGoneError or TokenRejectedError. It does
-// not guess replay safety for transport failures: callers must apply the
-// operation-specific retry policy for timeouts and connection errors.
+// IsRetryable reports whether sending the same request again can succeed: the
+// server's `retryable` for a lifecycle error, a Portal error or a data-plane API error,
+// including errors wrapped by SandboxGoneError or TokenRejectedError. A lifecycle or
+// Portal answer without `retryable` (an older server, or a body that isn't Pine's) is
+// retryable only when it set Retry-After. An attach that did not complete
+// (*AttachAuthorizationCommittedError, *BindError, *BindTimeoutError) is not retryable,
+// whatever error it wraps. It does not guess replay safety for transport failures: callers
+// must apply the operation-specific retry policy for timeouts and connection errors.
 func IsRetryable(err error) bool {
 	var stopErr *StopSaveError
 	if errors.As(err, &stopErr) {
 		return stopErr.Retryable
 	}
+	// These wrap the error that ended the attach, but resending that request is not what
+	// recovers: the attach has to be started again.
+	var committed *AttachAuthorizationCommittedError
+	var bindErr *BindError
+	var bindTimeout *BindTimeoutError
+	if errors.As(err, &committed) || errors.As(err, &bindErr) || errors.As(err, &bindTimeout) {
+		return false
+	}
+	// A Portal error wraps the *APIError it was built from; its own judgment comes first.
+	if retryable, ok := tokens.Retryable(err); ok {
+		return retryable
+	}
 	var apiErr *problem.APIError
-	return errors.As(err, &apiErr) && apiErr.Retryable
+	if errors.As(err, &apiErr) {
+		return apiErr.Retryable
+	}
+	retryable, _ := controlplane.Retryable(err)
+	return retryable
 }
 
 // AttachAuthorizationCommittedError means Portal committed a new binding
@@ -220,10 +245,10 @@ type (
 	// BindTimeoutError means the Computer wasn't ready to attach within the readiness
 	// budget.
 	BindTimeoutError = bind.BindTimeoutError
-	// TokenRejectedError: a 401 on the binding's Computer token (ct_) — a report that
-	// the Computer no longer recognizes the binding, not an instruction to re-attach. On
-	// a running Computer this is binding_auth_lost; attach again only once the Computer
-	// is confirmed stopped. A 401 on a session token (ps_) is a plain *APIError.
+	// TokenRejectedError: the Computer answered 401 to the Computer token (ct_). Use the
+	// token saved when the current runtime was started (ReconnectComputer with that binding),
+	// StartComputer if it is stopped, or, if that token is lost, StopComputer and then
+	// StartComputer. A 401 on a session token (ps_) is a plain *APIError.
 	// (Renamed from RebindRequiredError in 0.3.9.)
 	TokenRejectedError = bind.TokenRejectedError
 )

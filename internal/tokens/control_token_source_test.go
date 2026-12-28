@@ -268,7 +268,7 @@ func TestToken_429_RetriesThenSucceeds(t *testing.T) {
 	var sleeps int32
 	s, _ := newTestSource(t, func(w http.ResponseWriter, r *http.Request) {
 		if atomic.AddInt32(&hits, 1) == 1 {
-			w.WriteHeader(429)
+			retryableAnswer(w, 429)
 			return
 		}
 		fmt.Fprint(w, `{"token":"jws-ok","expires_in":3600}`)
@@ -295,7 +295,7 @@ func TestToken_ContextCancelledDuringBackoff(t *testing.T) {
 	var hits int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt32(&hits, 1)
-		w.WriteHeader(429) // readiness/retryable forever
+		retryableAnswer(w, 429) // retryable forever
 	}))
 	t.Cleanup(srv.Close)
 	client := transport.New("http", strings.TrimPrefix(srv.URL, "http://"))
@@ -319,7 +319,7 @@ func TestToken_429_ExhaustsToRateLimited(t *testing.T) {
 	var hits int32
 	s, _ := newTestSource(t, func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt32(&hits, 1)
-		w.WriteHeader(429)
+		retryableAnswer(w, 429)
 	}, WithMaxAttempts(2))
 
 	_, err := s.Token(context.Background(), false)
@@ -336,7 +336,7 @@ func TestToken_5xx_RetriesThenExhausts(t *testing.T) {
 	var hits int32
 	s, _ := newTestSource(t, func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt32(&hits, 1)
-		w.WriteHeader(503)
+		retryableAnswer(w, 503)
 	}, WithMaxAttempts(3))
 
 	_, err := s.Token(context.Background(), false)
@@ -442,7 +442,7 @@ func TestToken_RetryAfterIsAFloorOnTheBackoff(t *testing.T) {
 			w.Header().Set("Retry-After", "10")
 			w.WriteHeader(503)
 		case 3:
-			w.WriteHeader(503)
+			retryableAnswer(w, 503)
 		default:
 			fmt.Fprint(w, `{"token":"jws-ok","expires_in":3600}`)
 		}
@@ -489,6 +489,100 @@ func TestToken_RetryAfterBeyondTheCeilingEndsTheMint(t *testing.T) {
 		}
 		if base.Status != status || base.RetryAfter != time.Minute || atomic.LoadInt32(&hits) != 1 {
 			t.Errorf("%d: status=%d retryAfter=%v hits=%d, want %d, 1m0s, 1", status, base.Status, base.RetryAfter, hits, status)
+		}
+	}
+}
+
+// retryableAnswer is Portal's problem for a refusal it marks retryable.
+func retryableAnswer(w http.ResponseWriter, status int) {
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(status)
+	fmt.Fprintf(w, `{"type":"urn:pinesandbox:problem:service-unavailable","status":%d,"retryable":true}`, status)
+}
+
+// TestToken_SendsAgainOnlyWhatPortalMarksRetryable: Portal's answer decides, not the status:
+// its retryable, else a positive Retry-After. A refusal it marks not retryable, or a load
+// balancer's HTML 5xx without Retry-After, ends the mint after one request.
+func TestToken_SendsAgainOnlyWhatPortalMarksRetryable(t *testing.T) {
+	cases := []struct {
+		name, body, retryAfter string
+		status                 int
+		wantHits               int32
+		wantType               string
+	}{
+		{"Portal 503 retryable false", `{"type":"urn:pinesandbox:problem:internal","status":503,"retryable":false}`, "", 503, 1, "*tokens.ControlTokenError"},
+		{"HTML 502 without Retry-After", `<html>502 Bad Gateway</html>`, "", 502, 1, "*tokens.ControlTokenError"},
+		{"HTML 429 without Retry-After", `<html>429</html>`, "", 429, 1, "*tokens.RateLimited"},
+		{"HTML 502 with Retry-After", `<html>502 Bad Gateway</html>`, "1", 502, 2, ""},
+		{"Portal 503 retryable true", `{"type":"urn:pinesandbox:problem:internal","status":503,"retryable":true}`, "", 503, 2, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var hits int32
+			s, _ := newTestSource(t, func(w http.ResponseWriter, r *http.Request) {
+				if atomic.AddInt32(&hits, 1) == 1 {
+					if tc.retryAfter != "" {
+						w.Header().Set("Retry-After", tc.retryAfter)
+					}
+					w.WriteHeader(tc.status)
+					fmt.Fprint(w, tc.body)
+					return
+				}
+				fmt.Fprint(w, `{"token":"jws-ok","expires_in":3600}`)
+			})
+			tok, err := s.Token(context.Background(), false)
+			if got := atomic.LoadInt32(&hits); got != tc.wantHits {
+				t.Errorf("hits = %d, want %d", got, tc.wantHits)
+			}
+			if tc.wantType == "" {
+				if err != nil || tok != "jws-ok" {
+					t.Errorf("Token = %q, %v; want the minted token", tok, err)
+				}
+				return
+			}
+			if got := fmt.Sprintf("%T", err); got != tc.wantType {
+				t.Fatalf("err = %s (%v), want %s", got, err, tc.wantType)
+			}
+			if retryable, _ := Retryable(err); retryable {
+				t.Errorf("err reports retryable: %v", err)
+			}
+		})
+	}
+}
+
+// TestToken_PortalTimeoutAnswerFollowsPortalsRetryable: a Portal 504 on the mint is an
+// answer judged by Portal's rule: resent after its Retry-After, else the mint ends at once.
+func TestToken_PortalTimeoutAnswerFollowsPortalsRetryable(t *testing.T) {
+	for _, tc := range []struct {
+		retryAfter string
+		wantHits   int32
+	}{{"1", 2}, {"", 1}} {
+		var hits int32
+		var slept []time.Duration
+		s, _ := newTestSource(t, func(w http.ResponseWriter, r *http.Request) {
+			if atomic.AddInt32(&hits, 1) == 1 {
+				if tc.retryAfter != "" {
+					w.Header().Set("Retry-After", tc.retryAfter)
+				}
+				w.WriteHeader(http.StatusGatewayTimeout)
+				fmt.Fprint(w, `<html>504 Gateway Timeout</html>`)
+				return
+			}
+			fmt.Fprint(w, `{"token":"jws-ok","expires_in":3600}`)
+		}, WithSleeper(func(_ context.Context, d time.Duration) error { slept = append(slept, d); return nil }))
+		tok, err := s.Token(context.Background(), false)
+		if got := atomic.LoadInt32(&hits); got != tc.wantHits {
+			t.Errorf("Retry-After %q: hits = %d, want %d", tc.retryAfter, got, tc.wantHits)
+		}
+		if tc.retryAfter != "" {
+			if err != nil || tok != "jws-ok" || len(slept) != 1 || slept[0] != time.Second {
+				t.Errorf("Retry-After %q: Token = %q, %v, slept %v; want the token after 1s", tc.retryAfter, tok, err, slept)
+			}
+			continue
+		}
+		var e *ControlTokenError
+		if !errors.As(err, &e) || e.Status != 504 || e.Retryable {
+			t.Errorf("no Retry-After: err = %T (%v), want a non-retryable 504 *ControlTokenError", err, err)
 		}
 	}
 }

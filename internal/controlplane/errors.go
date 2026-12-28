@@ -33,10 +33,28 @@ type cpBase struct {
 	Op         string // "<METHOD> <path>" (query-stripped)
 	RequestID  string
 	RetryAfter time.Duration // the Retry-After header's integer seconds; 0 when absent or malformed
-	Cause      error
+	// Retryable is the server's retryable: the same request, sent again unchanged, can
+	// succeed. From a server that doesn't send it, true only when it set Retry-After.
+	Retryable bool
+	// Reason refines Code where the server gives one, such as which lifecycle conflict a
+	// 409 is.
+	Reason string
+	Cause  error
 }
 
 func (b cpBase) Unwrap() error { return b.Cause }
+
+func (b cpBase) retryable() bool { return b.Retryable }
+
+// Retryable returns the lifecycle server's retry judgment for a control-plane error in
+// err's chain, and whether there is one.
+func Retryable(err error) (retryable, ok bool) {
+	var r interface{ retryable() bool }
+	if errors.As(err, &r) {
+		return r.retryable(), true
+	}
+	return false, false
+}
 
 func cpErr(b cpBase) string {
 	return fmt.Sprintf("pinesandbox: control plane %d: %s", b.Status, b.Msg) +
@@ -88,9 +106,6 @@ func (e *ServerError) Error() string { return cpErr(e.cpBase) }
 // SDK does not retry — capacity frees only when another of the project's Computers stops.
 var ErrCapacityExceeded = errors.New("pinesandbox: project is at its concurrent Computer limit")
 
-// capacityExceededCode is the lifecycle server's machine code for ErrCapacityExceeded.
-const capacityExceededCode = "COMPUTER_CAPACITY_EXCEEDED"
-
 // CapacityExceededError: 429 COMPUTER_CAPACITY_EXCEEDED — errors.Is(err, ErrCapacityExceeded).
 type CapacityExceededError struct{ cpBase }
 
@@ -103,9 +118,6 @@ func (e *CapacityExceededError) Is(target error) bool { return target == ErrCapa
 // Nothing was provisioned; the SDK does not retry — the caller decides, after RetryAfter.
 var ErrCreateRateLimited = errors.New("pinesandbox: project is at its per-minute Computer create limit")
 
-// createRateLimitedCode is the lifecycle server's machine code for ErrCreateRateLimited.
-const createRateLimitedCode = "COMPUTER_CREATE_RATE_LIMITED"
-
 // CreateRateLimitedError: 429 COMPUTER_CREATE_RATE_LIMITED — errors.Is(err, ErrCreateRateLimited).
 type CreateRateLimitedError struct{ cpBase }
 
@@ -114,29 +126,42 @@ func (e *CreateRateLimitedError) Error() string { return cpErr(e.cpBase) }
 func (e *CreateRateLimitedError) Is(target error) bool { return target == ErrCreateRateLimited }
 
 // statusError maps a non-OK control-plane response to a typed error, mirroring the Ruby
-// raise_for_status!. method/path/host/the X-Request-Id header stamp the resource spine (WHICH
+// raise_for_status!. method/path/host and the request id (the body's, else the X-Request-Id
+// header) stamp the resource spine (WHICH
 // operation on WHICH host, plus the precision handle) so a create/get/destroy/pause/resume
 // failure is self-describing in a generic handler.
 func statusError(method, path, host string, resp *transport.Response) error {
+	body := decodeAnswer(resp.Body)
 	b := cpBase{
 		Status:     resp.Status,
-		Code:       statusCode(resp.Body),
-		Msg:        statusMessage(resp.Status, resp.Body),
+		Code:       body.Code,
+		Msg:        body.message(resp.Status),
 		Body:       string(resp.Body),
 		Host:       host,
 		Op:         transport.Operation(method, path),
-		RequestID:  resp.Headers.Get("X-Request-Id"),
+		RequestID:  body.RequestID,
 		RetryAfter: retryAfter(resp.Headers.Get("Retry-After")),
+		Reason:     body.Reason,
 	}
+	if b.RequestID == "" {
+		b.RequestID = resp.Headers.Get("X-Request-Id")
+	}
+	b.Retryable = problem.AnswerRetryable(body.Retryable, b.RetryAfter)
 	status := resp.Status
+	switch problem.HandledLifecycle(status, b.Code, body.Type) {
+	case "SpendLimitReachedError":
+		return &problem.SpendLimitReachedError{Status: status, Code: problem.SpendLimitReachedCode, Msg: b.Msg,
+			Host: b.Host, Op: b.Op, RequestID: b.RequestID}
+	case "CapacityExceededError":
+		return &CapacityExceededError{b}
+	case "CreateRateLimitedError":
+		return &CreateRateLimitedError{b}
+	}
 	switch {
 	case status == 400:
 		return &BadRequestError{b}
 	case status == 401:
 		return &UnauthorizedError{b}
-	case status == 403 && problemType(resp.Body) == problem.SpendLimitReachedType:
-		return &problem.SpendLimitReachedError{Status: status, Code: problem.SpendLimitReachedCode, Msg: b.Msg,
-			Host: b.Host, Op: b.Op, RequestID: b.RequestID}
 	case status == 403:
 		return &ForbiddenError{b}
 	case status == 404:
@@ -145,10 +170,6 @@ func statusError(method, path, host string, resp *transport.Response) error {
 		return &ConflictError{b}
 	case status == 422:
 		return &UnprocessableEntityError{b}
-	case status == 429 && b.Code == capacityExceededCode:
-		return &CapacityExceededError{b}
-	case status == 429 && b.Code == createRateLimitedCode:
-		return &CreateRateLimitedError{b}
 	case status >= 500 && status <= 599:
 		return &ServerError{b}
 	default:
@@ -166,42 +187,42 @@ func retryAfter(v string) time.Duration {
 	return time.Duration(n) * time.Second
 }
 
-// statusCode returns the {code,message} body's machine code, or "" when absent.
-func statusCode(body []byte) string {
-	var m struct {
-		Code string `json:"code"`
-	}
-	if json.Unmarshal(body, &m) != nil {
-		return ""
-	}
-	return m.Code
+// answer is the body of a lifecycle error: {code, message} from older servers, and an RFC
+// 9457 problem that keeps code and message from newer ones. Every member is optional.
+type answer struct {
+	Code, Type, Message, Detail, Title, Error, Reason, RequestID string
+	Retryable                                                    *bool // nil when absent or null
 }
 
-// problemType is the body's RFC 9457 type, which the gateway's own refusals carry.
-func problemType(body []byte) string {
-	var m struct {
-		Type string `json:"type"`
+// decodeAnswer reads body's members one by one, so a member of another shape (an older
+// server's 422 `detail` list) loses only itself. A body that isn't a JSON object (an HTML
+// 502 from a load balancer) is an empty answer.
+func decodeAnswer(body []byte) answer {
+	var members map[string]json.RawMessage
+	if json.Unmarshal(body, &members) != nil {
+		return answer{}
 	}
-	if json.Unmarshal(body, &m) != nil {
-		return ""
+	text := func(name string) string {
+		var s string
+		_ = json.Unmarshal(members[name], &s)
+		return s
 	}
-	return m.Type
+	a := answer{Code: text("code"), Type: text("type"), Message: text("message"), Detail: text("detail"),
+		Title: text("title"), Error: text("error"), Reason: text("reason"), RequestID: text("request_id")}
+	// Only a boolean is a judgment; null or another shape is as if the member were absent.
+	var retryable *bool
+	if json.Unmarshal(members["retryable"], &retryable) == nil {
+		a.Retryable = retryable
+	}
+	return a
 }
 
-// statusMessage surfaces whichever message field is present: control-plane errors are
-// {code,message}; a bundled bind/coord error would be RFC-9457 {title,detail}.
-func statusMessage(status int, body []byte) string {
-	var m struct {
-		Message string `json:"message"`
-		Detail  string `json:"detail"`
-		Title   string `json:"title"`
-		Error   string `json:"error"`
-	}
-	if json.Unmarshal(body, &m) == nil {
-		for _, s := range []string{m.Message, m.Detail, m.Title, m.Error} {
-			if s != "" {
-				return s
-			}
+// message surfaces the problem's detail, else whichever older member is present, else a
+// status line.
+func (a answer) message(status int) string {
+	for _, s := range []string{a.Detail, a.Message, a.Title, a.Error} {
+		if s != "" {
+			return s
 		}
 	}
 	return fmt.Sprintf("control plane error (HTTP %d)", status)

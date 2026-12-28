@@ -5,6 +5,7 @@
 package tokens
 
 import (
+	"errors"
 	"fmt"
 	"time"
 
@@ -29,10 +30,26 @@ type tokenBase struct {
 	// RetryAfter is the response's Retry-After, when it set one: how long Portal asked
 	// the caller to wait before trying again.
 	RetryAfter time.Duration
-	Cause      error
+	// Retryable is Portal's retryable: the same request, sent again unchanged, can
+	// succeed. From an answer without it, true only when Portal set Retry-After; false
+	// for an error the SDK made itself.
+	Retryable bool
+	Cause     error
 }
 
 func (b tokenBase) Unwrap() error { return b.Cause }
+
+func (b tokenBase) retryable() bool { return b.Retryable }
+
+// Retryable returns Portal's retry judgment for a Portal error in err's chain, and
+// whether there is one.
+func Retryable(err error) (retryable, ok bool) {
+	var r interface{ retryable() bool }
+	if errors.As(err, &r) {
+		return r.retryable(), true
+	}
+	return false, false
+}
 
 func tokErr(label string, b tokenBase) string {
 	var head string
@@ -61,6 +78,7 @@ func tokenBaseFrom(msg string, ae *problem.APIError) tokenBase {
 		Code:       ae.ProblemType,
 		Reason:     ae.Reason,
 		RetryAfter: ae.RetryAfter,
+		Retryable:  problem.PortalRetryable(ae),
 		Cause:      ae,
 	}
 }

@@ -18,11 +18,13 @@ func Operation(method, path string) string {
 	return method + " " + path
 }
 
-// TimeoutError is a normalized request timeout: a net timeout, a context deadline, or a
-// 408/504 from the gateway. Integrators never see a raw net/url/http error. Host / Op /
-// RequestID are the resource-first troubleshooting context (WHICH Computer, WHICH operation,
-// and — for a 408/504, which is a real response — the request id); they are rendered ONCE
-// via the shared ContextSuffix, so no caller folds context into Msg by hand.
+// TimeoutError is a normalized request timeout with no answer: a net timeout, a context
+// deadline, or a stream that went quiet. A 408 or 504 is an answer, not a TimeoutError:
+// it is the error its route raises for any other status.
+// Integrators never see a raw net/url/http error. Host / Op / RequestID are the
+// resource-first troubleshooting context (WHICH Computer, WHICH operation, and the request
+// id of an established stream); they are rendered ONCE via the shared ContextSuffix, so no
+// caller folds context into Msg by hand.
 type TimeoutError struct {
 	Host      string
 	Op        string // "<METHOD> <path>" (query-stripped)

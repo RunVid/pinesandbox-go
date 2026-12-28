@@ -3,10 +3,62 @@
 All notable changes to the Pine Computer Go SDK (`go.pinesandbox.io/computer`,
 package `pinesandbox`) are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/). The current beta compatibility
-line is `v0.3.x`: a patch release deprecates and never removes, and removals wait
+line is `v0.4.x`: a patch release deprecates and never removes, and removals wait
 for the next minor version (`v0.3.17`, and the release after `v0.3.18` that
 renamed the Runtime names to Sandbox, were the exceptions). Review release notes
 before adopting a new minor version.
+
+## [0.4.0] — 2026-12-28
+
+### Added
+
+- `Session.AuthorSkill` accepts scripts, references and binary assets alongside the instructions. Read a version to review its files before activation.
+- `Skills.SetEnabledWithOptions` can check the installed digest. The existing `Skills.SetEnabled` signature is unchanged.
+- Install a ZIP, session folder or named skill from a public GitHub repository in one call. Download, enable, disable or remove installed skills. Pass the installed digest as `ExpectedDigest` to replace a skill.
+- `computer.Skills().Inventory(ctx)` returns enabled and disabled skills plus any unavailable sources in one request.
+
+- `TerminalStepTooLarge`: the `terminal_reason` of a turn that stopped because one step produced more
+  output than Pine can record for one step, or a screen capture was larger than Pine can record.
+  Such a turn used to end `storage_exhausted`, whose summary now says which limit the turn hit:
+  the history Pine records for one turn, or a full agent history.
+
+### Changed
+
+- **Breaking:** `Session.Learn`, `Teach` and `Refine` wait for the authoring result, as in the
+  other Pine SDKs, and return `*LearnResult` or `*TeachResult` instead of the raw accepted
+  run. A run that fails, is canceled or is interrupted returns an error. For the old
+  behavior use `StartLearn`, `StartTeach` and `StartRefine`.
+- **Breaking:** `IsRetryable` answers the lifecycle server's `retryable` for a control-plane
+  error (`*ServerError`, `*ConflictError`, `*CapacityExceededError`, `*CreateRateLimitedError`,
+  …); it returned `false` for every one of them. These errors gain `Retryable` and `Reason` (for
+  example which lifecycle conflict a 409 is). From a server that doesn't send `retryable`, an
+  error is retryable only when the answer set `Retry-After`, as a rate-limited create does.
+- **Breaking:** Portal errors (`*AttachCredentialsError`, `*ProjectAccessDenied`,
+  `*ControlTokenError` and the rest) gain `Retryable`, Portal's `retryable`, and `IsRetryable`
+  answers it. For a Portal 5xx without `retryable` or `Retry-After` (a load balancer's page, for
+  example) it answers `false`; it used to answer `true`.
+- **Breaking:** `IsRetryable` answers `false` for an attach that did not complete
+  (`*AttachAuthorizationCommittedError`, `*BindError`, `*BindTimeoutError`), whatever error it
+  wraps; it used to answer the wrapped error's judgment.
+- A lifecycle error's text is the problem's `detail`, falling back to `message`.
+- Start, Recover and `AttachComputer` resend the attach-credentials request when Portal refuses
+  it with `retryable` true (for example 503 `sandbox-check-unavailable`), within
+  `BindReadyTimeout`; the first such refusal used to end the call and shut the runtime down.
+- `TokenRejectedError`'s message no longer calls a Computer-token 401 `binding_auth_lost`.
+- **Breaking:** the control-token mint is sent again only when Portal's answer is retryable (or,
+  without `retryable`, has `Retry-After`), not on every `429`/`5xx`.
+- **Breaking:** a Portal `408` or `504` answer is the route's error (for example
+  `*AttachCredentialsError`, `*ControlTokenError` or `*APIError`), judged like any other Portal
+  answer, as in the other SDKs. It used to be a `*TimeoutError`, so
+  `errors.As(err, &timeoutErr)` no longer matches it, and a lifecycle wait (Start's readiness
+  wait, `Stop`, `Pause`, `Resume`) whose control-token refresh gets a `504` that isn't retryable
+  ends with `*ControlTokenError` where it used to keep polling.
+
+### Fixed
+
+- `Stop` and `Client.StopComputer` return success when their Stop conflicts with another client's Stop
+  that has already finished, so the Computer is gone or its compute released.
+  A conflict with any other state still raises.
 
 ## [0.3.22] — 2026-11-18
 

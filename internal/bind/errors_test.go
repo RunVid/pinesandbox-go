@@ -21,7 +21,8 @@ func TestErrorVocabulary(t *testing.T) {
 		{&SandboxUnusableError{base{409, "m", cause}}, "Computer sandbox cannot be attached"},
 		{&SavedStateUnavailableError{base{503, "m", cause}}, "saved state unavailable"},
 		{&BindTimeoutError{base{0, "m", cause}}, "timeout"},
-		{&TokenRejectedError{base{401, "m", cause}}, "token rejected"},
+		// Its message is the whole text (it names the 401 itself), so no label precedes it.
+		{&TokenRejectedError{base{401, "m", cause}}, "pinesandbox: m"},
 	}
 	for _, c := range cases {
 		s := c.err.Error()
