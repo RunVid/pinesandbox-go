@@ -75,6 +75,7 @@ var implementedServerSDKOperations = map[string]any{
 	"answerAgentV2":        (*AgentMode).Answer,
 	"steerAgentV2":         (*AgentMode).Steer,
 	"cancelAgentV2":        (*AgentMode).Cancel,
+	"configurePlugin":      (*Plugins).Configure,
 	"resetAgentThreadV2":   (*AgentMode).Reset,
 	"getAgentV2":           (*AgentMode).Status,
 	"getAgentTurnsV2":      (*AgentMode).Turns,
@@ -93,7 +94,10 @@ var implementedServerSDKOperations = map[string]any{
 	// skills
 	"getCapabilities":      (*Computer).Capabilities,
 	"downloadSkillPackage": (*Skills).Download,
+	"listPlugins":          (*Plugins).List,
+	"installPlugin":        (*Plugins).Install,
 	"uploadSkillPackage":   (*Skills).Install,
+	"removePlugin":         (*Plugins).Remove,
 	"removeInstalledSkill": (*Skills).Remove,
 	"listSkills":           (*Skills).List,
 	"getSkill":             (*Skills).Get,

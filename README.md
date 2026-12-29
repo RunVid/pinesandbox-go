@@ -379,7 +379,8 @@ The SDK attaches the right one per call.
 30 seconds to 3 minutes, and return the draft or why there is none. To follow the run
 yourself, `StartLearn`, `StartTeach` and `StartRefine` return the accepted `*AuthorRun` at
 once; read its progress and result through `Session.AuthorEvents(run.AuthorID, …)`. Manage
-learned skills through `Computer.Skills()`.
+learned and imported skills through `Computer.Skills()`. Use `Computer.Plugins()`
+for bundles and remote tools.
 
 Use `pine.SkillSource{Archive: zipBytes}` for a ZIP or pass a session folder.
 For a public GitHub skill, pass the repository and the name in `SKILL.md`.
@@ -393,8 +394,48 @@ _, err := computer.Skills().Install(ctx, source, pine.InstallSkillOptions{Enable
 if err != nil { return err }
 ```
 
+To install several skills together, use an [Agent Plugins 1.0](https://github.com/agentplugins/agent-plugins-spec/blob/main/spec/1.0.0.md)
+bundle with `plugin.json` and `skills/<name>/SKILL.md` at its root.
+For example, `computer.Plugins().Install(ctx, pine.SkillSource{Archive: zipBytes}, pine.InstallPluginOptions{Enabled: &enabled})` enables new skills.
+A session folder or a public repository also works. Use the names returned by the
+skill list, such as `finance:payroll`. You can select it alongside a standalone
+`payroll` skill in the same run. Each has its own enabled state. Retrying
+identical content preserves each skill's enabled state.
+
+To update the plugin, pass its installed digest to the same call.
+For example, `computer.Plugins().Install(ctx, pine.SkillSource{Archive: zipBytes}, pine.InstallPluginOptions{ExpectedDigest: digest})`.
+Skills that remain keep their settings. New skills start disabled unless you enable
+them during installation. Missing skills and servers are removed. Use `Plugins.Remove` with the plugin name
+and digest from `Plugins.List` to remove the whole plugin.
+
+When a plugin declares a remote MCP server, you can connect it during
+installation. All current and future sessions on this Computer can use the
+account. Supply an independently approved URL matching the declaration.
+For authenticated servers, use a revocable token scoped to this Computer.
+
+```go
+connections := pine.PluginConnections{"mail": {URL: approvedURL, AccessToken: token}}
+installed, err := computer.Plugins().Install(ctx, pine.SkillSource{Archive: zipBytes},
+    pine.InstallPluginOptions{Enabled: &enabled, Connections: connections})
+if err != nil { return err }
+fmt.Println(string(installed))
+```
+
+When updating a plugin, omit `Connections` to keep approvals for unchanged
+server names and exact URLs. Disabling a skill leaves tool access unchanged.
+`connected_servers` lists configured servers. A provider can still reject
+an expired or revoked token.
+
+Keep refresh tokens in your backend. To rotate an access token, pass the
+full set of connections to `Plugins.Configure`. The next run or answer can
+use the new token. To disconnect every server in the finance plugin, call
+`computer.Plugins().Configure(ctx, "finance", pine.PluginConnections{})`.
+Check `checkpoint.ok` before relying on changes after restart. An ephemeral
+Computer returns `checkpoint.skipped` and saves no state. Revoke old tokens at
+the provider, which authorizes each call and enforces write approvals. Tool results can remain in agent history.
+
 Installation requires the Computer token. New imports start disabled unless
-you enable them. To replace an import, pass its current digest from the
+you enable them. To replace a standalone import, pass its current digest from the
 inventory as `ExpectedDigest`. Replacements keep their enabled state unless
 you override it. Check the checkpoint result before relying on a change
 across restarts.

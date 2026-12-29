@@ -8,6 +8,12 @@ for the next minor version (`v0.3.17`, and the release after `v0.3.18` that
 renamed the Runtime names to Sandbox, were the exceptions). Review release notes
 before adopting a new minor version.
 
+## [0.4.1] — 2026-12-29
+
+### Added
+
+- `Plugins.List`, `Plugins.Install` and `Plugins.Remove` manage Agent Plugins 1.0 bundles. Pass `ExpectedDigest` to install a replacement in one call. Select bundled skills by `plugin:skill` alongside standalone skills. Supply `Connections` at install or use `Plugins.Configure` to manage persistent MCP connections for all sessions on the Computer.
+
 ## [0.4.0] — 2026-12-28
 
 ### Added

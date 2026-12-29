@@ -12,6 +12,10 @@ import (
 
 // ---- served skills (Computer-level) ----
 
+func (c *Client) ListPlugins(ctx context.Context, token string) (json.RawMessage, error) {
+	return c.envelopeField(ctx, "GET", "/v1/plugins", token, nil, "plugins")
+}
+
 // ListSkills returns the raw array of curated skills, active learned skills, and enabled packages.
 func (c *Client) ListSkills(ctx context.Context, token string) (json.RawMessage, error) {
 	return c.envelopeField(ctx, "GET", "/v1/skills", token, nil, "skills")
@@ -49,6 +53,37 @@ type InstallSkillOptions struct {
 }
 
 func (c *Client) InstallSkill(ctx context.Context, token string, source SkillSource, opts InstallSkillOptions) (json.RawMessage, error) {
+	return c.installSkills(ctx, token, "/v1/skills", source, opts, nil)
+}
+
+type PluginConnection struct {
+	URL         string `json:"url"`
+	AccessToken string `json:"access_token,omitempty"`
+}
+type PluginConnections map[string]PluginConnection
+type InstallPluginOptions struct {
+	Enabled        *bool
+	ExpectedDigest string
+	Connections    PluginConnections
+}
+
+func (c *Client) ConfigurePlugin(ctx context.Context, token, name string, connections PluginConnections) (json.RawMessage, error) {
+	body, err := json.Marshal(map[string]PluginConnections{"connections": connections})
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.do(ctx, "PUT", "/v1/plugins/"+url.PathEscape(name)+"/connections", token, body)
+	if err != nil {
+		return nil, err
+	}
+	return json.RawMessage(resp.Body), nil
+}
+
+func (c *Client) InstallPlugin(ctx context.Context, token string, source SkillSource, opts InstallPluginOptions) (json.RawMessage, error) {
+	return c.installSkills(ctx, token, "/v1/plugins", source, InstallSkillOptions{Enabled: opts.Enabled, ExpectedDigest: opts.ExpectedDigest}, opts.Connections)
+}
+
+func (c *Client) installSkills(ctx context.Context, token, path string, source SkillSource, opts InstallSkillOptions, connections PluginConnections) (json.RawMessage, error) {
 	query := url.Values{}
 	if opts.Enabled != nil {
 		query.Set("enabled", strconv.FormatBool(*opts.Enabled))
@@ -56,24 +91,31 @@ func (c *Client) InstallSkill(ctx context.Context, token string, source SkillSou
 	if opts.ExpectedDigest != "" {
 		query.Set("expected_digest", opts.ExpectedDigest)
 	}
-	path := "/v1/skills"
 	if len(query) > 0 {
 		path += "?" + query.Encode()
 	}
 	req := coordReq{method: "POST", path: path, token: token}
 	folder := source.Session != "" || source.Path != ""
 	public := source.Repository != "" || source.Skill != ""
-	switch {
-	case source.Archive != nil && !folder && !public:
+	if (source.Archive != nil && (folder || public)) || (source.Archive == nil && folder == public) {
+		return nil, errors.New("pinesandbox: provide one ZIP, session folder or public repository skill")
+	}
+	if source.Archive != nil && connections == nil {
 		req.body, req.contentType = source.Archive, "application/zip"
-	case source.Archive == nil && folder != public:
-		data, err := json.Marshal(source)
+	} else {
+		var configured *PluginConnections
+		if connections != nil {
+			configured = &connections
+		}
+		data, err := json.Marshal(struct {
+			SkillSource
+			Archive     []byte             `json:"archive_base64,omitempty"`
+			Connections *PluginConnections `json:"connections,omitempty"`
+		}{source, source.Archive, configured})
 		if err != nil {
 			return nil, err
 		}
 		req.body, req.contentType = data, "application/json"
-	default:
-		return nil, errors.New("pinesandbox: provide one ZIP, session folder or public repository skill")
 	}
 	resp, err := c.send(ctx, req)
 	if err != nil {
@@ -92,6 +134,16 @@ func (c *Client) DownloadSkill(ctx context.Context, token, name, expectedDigest 
 		return nil, err
 	}
 	return resp.Body, nil
+}
+
+func (c *Client) RemovePlugin(ctx context.Context, token, name, digest string) (json.RawMessage, error) {
+	query := url.Values{"expected_digest": {digest}}
+	path := "/v1/plugins/" + url.PathEscape(name) + "?" + query.Encode()
+	resp, err := c.do(ctx, "DELETE", path, token, nil)
+	if err != nil {
+		return nil, err
+	}
+	return json.RawMessage(resp.Body), nil
 }
 
 func (c *Client) RemoveInstalledSkill(ctx context.Context, token, name, digest string) (json.RawMessage, error) {

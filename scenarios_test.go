@@ -292,7 +292,20 @@ func callScenario(ctx context.Context, t *testing.T, s scenario, client *Client,
 		}
 		return computer
 	}
+	accounts := func() PluginConnections {
+		var connections PluginConnections
+		data, err := json.Marshal(s.Call.Args["connections"])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = json.Unmarshal(data, &connections); err != nil {
+			t.Fatal(err)
+		}
+		return connections
+	}
 	switch s.Call.Verb {
+	case "Plugins.configure":
+		return value(needComputer().Plugins().Configure(ctx, str("name"), accounts()))
 	case "AgentMode.run":
 		return value(needSession().Agent().Run(ctx, str("goal"), RunOptions{IdempotencyKey: str("idempotency_key")}))
 	case "AgentMode.answer":
@@ -362,16 +375,32 @@ func callScenario(ctx context.Context, t *testing.T, s scenario, client *Client,
 		return value(needComputer().Stop(ctx))
 	case "Computer.sessions":
 		return value(needComputer().Sessions(ctx))
-	case "Skills.install":
+	case "Plugins.list":
+		return value(needComputer().Plugins().List(ctx))
+	case "Skills.install", "Plugins.install":
 		source := SkillSource{Session: str("session"), Path: str("path"), Repository: str("repository"), Skill: str("skill")}
 		if archive, ok := s.Call.Args["archive"].(string); ok {
 			source.Archive = []byte(archive)
+		} else if s.Call.Verb == "Plugins.install" {
+			raw, err := json.Marshal(s.Call.Args["source"])
+			if err != nil {
+				return nil, nil, err
+			}
+			if err := json.Unmarshal(raw, &source); err != nil {
+				return nil, nil, err
+			}
 		}
 		enabled, _ := s.Call.Args["enabled"].(bool)
-		return value(needComputer().Skills().Install(ctx, source, InstallSkillOptions{Enabled: &enabled, ExpectedDigest: str("expected_digest")}))
+		opts := InstallSkillOptions{Enabled: &enabled, ExpectedDigest: str("expected_digest")}
+		if s.Call.Verb == "Plugins.install" {
+			return value(needComputer().Plugins().Install(ctx, source, InstallPluginOptions{Enabled: opts.Enabled, ExpectedDigest: opts.ExpectedDigest, Connections: accounts()}))
+		}
+		return value(needComputer().Skills().Install(ctx, source, opts))
 	case "Skills.download":
 		data, err := needComputer().Skills().Download(ctx, str("name"), str("expected_digest"))
 		return value(string(data), err)
+	case "Plugins.remove":
+		return value(needComputer().Plugins().Remove(ctx, str("name"), str("expected_digest")))
 	case "Skills.remove":
 		return value(needComputer().Skills().Remove(ctx, str("name"), str("expected_digest")))
 	case "Skills.setEnabled":

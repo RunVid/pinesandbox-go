@@ -15,6 +15,7 @@ import (
 var facadeTypes = map[string]reflect.Type{
 	"Client":    reflect.TypeOf(&Client{}),
 	"Computer":  reflect.TypeOf(&Computer{}),
+	"Plugins":   reflect.TypeOf(&Plugins{}),
 	"Skills":    reflect.TypeOf(&Skills{}),
 	"Session":   reflect.TypeOf(&Session{}),
 	"AgentMode": reflect.TypeOf(&AgentMode{}),
@@ -55,6 +56,7 @@ var notVerbs = map[string]string{
 	"Computer.ComputerToken":   "accessor",
 	"Computer.PersistenceMode": "accessor",
 	"Computer.SandboxID":       "accessor",
+	"Computer.Plugins":         "navigation to the Plugins noun",
 	"Computer.Skills":          "navigation to the Skills noun",
 	"Computer.String":          "fmt.Stringer (redacted)",
 	"Computer.GoString":        "fmt.GoStringer (redacted)",
